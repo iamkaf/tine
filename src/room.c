@@ -148,77 +148,156 @@ static float rd_f32(rd *r) { uint32_t b = (uint32_t)rd_u(r, 4); float f; memcpy(
 static float rm_noise[ROOM_MAX], rm_ir[ROOM_MAX];
 static double rm_h[ROOM_MAX];
 
-/* Builds the impulse response into out (n of them); returns n, or -1. */
-int room_build(const uint8_t *rec, int len, int64_t *out, int cap)
+/* ---- work a step at a time (tine.c's loops use it too) ----
+ * Each loop that takes long keeps its place in a struct and stops when the
+ * step's budget is spent, to go on at the next call. A unit is roughly a
+ * nanosecond's work here. */
+typedef struct { int64_t spent, budget; } meter;
+#define MORE(m, cost) ((m)->spent >= (m)->budget ? 1 : ((m)->spent += (cost), 0))
+
+/* Builds the impulse response into out (n of them), a step at a time. */
+typedef struct {
+    rd r, t; const uint8_t *taps, *bands; int64_t *out;
+    int n, ntaps, ns, nb, bs, ch, k, b, i, phase;
+    pcg64 g; double predelay, fade, gain, lo, hi, rt, a, dot, sc; float sos[8][6], z[8][2];
+} room_job;
+static float rm_lp[1024];
+/* the record read: 0, or -1 if it is not one */
+static int room_begin(room_job *j, const uint8_t *rec, int len, int64_t *out, int cap)
 {
     rd r = {rec, rec + len, 0};
-    int n = (int)rd_u(&r, 4);
-    pcg64 g; g.s.hi = rd_u(&r, 8); g.s.lo = rd_u(&r, 8); g.inc.hi = rd_u(&r, 8); g.inc.lo = rd_u(&r, 8);
-    double predelay = rd_f64(&r), fade = rd_f64(&r), gain = rd_f64(&r);
-    if (r.bad || n < 1 || n > ROOM_MAX || n > cap) return -1;
-    if (!(predelay >= 0 && predelay <= 1 && fade > 0 && fade <= 1 && gain >= -1e6 && gain <= 1e6)) return -1;
-    zig_tables();
-    static float lp[1024]; float sos[8][6];                  /* static: a core's stack is small */
-    memset(lp, 0, sizeof lp); lp[0] = 1.0f;
-    int ntaps = (int)rd_u(&r, 1);
-    const uint8_t *taps = r.p; r.p += 17 * ntaps;
+    j->n = (int)rd_u(&r, 4); j->out = out;
+    j->g.s.hi = rd_u(&r, 8); j->g.s.lo = rd_u(&r, 8); j->g.inc.hi = rd_u(&r, 8); j->g.inc.lo = rd_u(&r, 8);
+    j->predelay = rd_f64(&r); j->fade = rd_f64(&r); j->gain = rd_f64(&r);
+    if (r.bad || j->n < 1 || j->n > ROOM_MAX || j->n > cap) return -1;
+    if (!(j->predelay >= 0 && j->predelay <= 1 && j->fade > 0 && j->fade <= 1 && j->gain >= -1e6 && j->gain <= 1e6)) return -1;
+    j->ntaps = (int)rd_u(&r, 1);
+    j->taps = r.p; r.p += 17 * j->ntaps;
     if (r.p > r.end) return -1;
-    int ns = (int)rd_u(&r, 1);
-    if (ns < 1 || ns > 8) return -1;
-    for (int s = 0; s < ns; s++) { sos[s][0] = rd_f32(&r); sos[s][1] = rd_f32(&r); sos[s][2] = rd_f32(&r); sos[s][3] = 1; sos[s][4] = rd_f32(&r); sos[s][5] = rd_f32(&r); }
+    j->ns = (int)rd_u(&r, 1);
+    if (j->ns < 1 || j->ns > 8) return -1;
+    for (int s = 0; s < j->ns; s++) { j->sos[s][0] = rd_f32(&r); j->sos[s][1] = rd_f32(&r); j->sos[s][2] = rd_f32(&r); j->sos[s][3] = 1; j->sos[s][4] = rd_f32(&r); j->sos[s][5] = rd_f32(&r); }
     if (r.bad) return -1;
-    sosfilt32((const float (*)[6])sos, ns, lp, 1024);
-    const uint8_t *bands = r.p;
-    for (int i = 0; i < n; i++) rm_h[i] = 0;
-    for (int c = 0; c < 2; c++) {
-        rd t = {taps, taps + 17 * ntaps, 0};
-        for (int k = 0; k < ntaps; k++) {
-            double ms = rd_f64(&t), tg = rd_f64(&t); int sign = (int8_t)rd_u(&t, 1);
+    j->bands = r.p; j->r = r;
+    j->phase = 0;
+    return 0;
+}
+/* 1 when out holds the response, 0 for more, -1 if the record is not one */
+static int room_run(room_job *j, meter *m)
+{
+    int n = j->n;
+    switch (j->phase) {
+    case 0:
+        zig_tables();
+        memset(rm_lp, 0, sizeof rm_lp); rm_lp[0] = 1.0f;
+        sosfilt32((const float (*)[6])j->sos, j->ns, rm_lp, 1024);
+        j->i = 0; j->phase = 1;
+        /* fall through */
+    case 1:
+        for (; j->i < n; j->i++) { if (MORE(m, 1)) return 0; rm_h[j->i] = 0; }
+        j->ch = 0; j->phase = 2;
+        /* fall through */
+    case 2:
+    channel:
+        if (j->ch == 2) { j->i = 0; j->phase = 9; goto out; }
+        { rd t = {j->taps, j->taps + 17 * j->ntaps, 0}; j->t = t; }
+        j->k = 0; j->phase = 3;
+        /* fall through */
+    case 3:                                       /* taps of the low-passed impulse */
+        for (; j->k < j->ntaps; j->k++) {
+            if (MORE(m, 2048)) return 0;
+            double ms = rd_f64(&j->t), tg = rd_f64(&j->t); int sign = (int8_t)rd_u(&j->t, 1);
             if (!(ms >= 0 && ms <= 10000 && tg >= -1e3 && tg <= 1e3)) return -1;
-            double jitter = -3.0 + 6.0 * pcg_double(&g);
+            double jitter = -3.0 + 6.0 * pcg_double(&j->g);
             int64_t off = (int64_t)(48000 * (ms + jitter) * 0.001);
             if (off < 0 || off >= n) return -1;
             double w = 0.5 * tg * sign;
-            for (int j = 0; j < 1024 && off + j < n; j++) rm_h[off + j] += w * (double)lp[j];
+            for (int q = 0; q < 1024 && off + q < n; q++) rm_h[off + q] += w * (double)rm_lp[q];
         }
-        for (int i = 0; i < n; i++) rm_ir[i] = 0;
-        r.p = bands;
-        int nb = (int)rd_u(&r, 1);
-        for (int b = 0; b < nb; b++) {
-            double lo = rd_f64(&r), hi = rd_f64(&r), rt = rd_f64(&r), a = rd_f64(&r);
-            int bs = (int)rd_u(&r, 1);
-            if (bs < 1 || bs > 8) return -1;
-            for (int s = 0; s < bs; s++) { sos[s][0] = rd_f32(&r); sos[s][1] = rd_f32(&r); sos[s][2] = rd_f32(&r); sos[s][3] = 1; sos[s][4] = rd_f32(&r); sos[s][5] = rd_f32(&r); }
-            if (r.bad || !(lo >= 0 && lo < hi && hi <= 24000 && rt > 0 && rt <= 100 && a >= -1e3 && a <= 1e3)) return -1;
-            for (int i = 0; i < n; i++) rm_noise[i] = (float)normal(&g);
-            sosfilt32((const float (*)[6])sos, bs, rm_noise, n);
-            double dot = 0;
-            for (int i = 0; i < n; i++) {
-                double t = (double)i / 48000.0 - predelay, ramp = t / fade;
-                ramp = ramp < 0 ? 0 : ramp > 1 ? 1 : ramp;
-                double u = (double)rm_noise[i] * dexp(-6.91 * t / rt) * ramp;
-                dot += u * u;
+        j->i = 0; j->phase = 4;
+        /* fall through */
+    case 4:
+        for (; j->i < n; j->i++) { if (MORE(m, 1)) return 0; rm_ir[j->i] = 0; }
+        j->r.p = j->bands;
+        j->nb = (int)rd_u(&j->r, 1); j->b = 0;
+        j->phase = 5;
+        /* fall through */
+    case 5:
+    band:
+        if (j->b == j->nb) { j->i = 0; j->phase = 8; goto sum; }
+        j->lo = rd_f64(&j->r); j->hi = rd_f64(&j->r); j->rt = rd_f64(&j->r); j->a = rd_f64(&j->r);
+        j->bs = (int)rd_u(&j->r, 1);
+        if (j->bs < 1 || j->bs > 8) return -1;
+        for (int s = 0; s < j->bs; s++) { j->sos[s][0] = rd_f32(&j->r); j->sos[s][1] = rd_f32(&j->r); j->sos[s][2] = rd_f32(&j->r); j->sos[s][3] = 1; j->sos[s][4] = rd_f32(&j->r); j->sos[s][5] = rd_f32(&j->r); }
+        if (j->r.bad || !(j->lo >= 0 && j->lo < j->hi && j->hi <= 24000 && j->rt > 0 && j->rt <= 100 && j->a >= -1e3 && j->a <= 1e3)) return -1;
+        for (int s = 0; s < 8; s++) j->z[s][0] = j->z[s][1] = 0;
+        j->i = 0; j->phase = 6;
+        /* fall through */
+    case 6:                                       /* Gaussian noise through the band's filter */
+        for (; j->i < n; j->i++) {
+            if (MORE(m, 30 + 12 * j->bs)) return 0;
+            float c = (float)normal(&j->g);
+            for (int s = 0; s < j->bs; s++) {
+                float y = j->sos[s][0] * c + j->z[s][0];
+                j->z[s][0] = j->sos[s][1] * c - j->sos[s][4] * y + j->z[s][1];
+                j->z[s][1] = j->sos[s][2] * c - j->sos[s][5] * y;
+                c = y;
             }
-            if (!(dot > 0 && dot <= 1.7976931348623157e308)) return -1;
-            double sc = dsqrt((hi - lo) / (48000 / 2) / dot);
-            for (int i = 0; i < n; i++) {
-                double t = (double)i / 48000.0 - predelay, ramp = t / fade;
-                ramp = ramp < 0 ? 0 : ramp > 1 ? 1 : ramp;
-                double u = (double)rm_noise[i] * dexp(-6.91 * t / rt) * ramp;
-                rm_ir[i] = (float)((double)rm_ir[i] + u * a * sc);
-            }
+            rm_noise[j->i] = c;
         }
-        for (int i = 0; i < n; i++) rm_h[i] += 0.5 * (double)rm_ir[i];
+        j->dot = 0; j->i = 0; j->phase = 7;
+        /* fall through */
+    case 7:
+        for (; j->i < n; j->i++) {
+            if (MORE(m, 40)) return 0;
+            int i = j->i;
+            double t = (double)i / 48000.0 - j->predelay, ramp = t / j->fade;
+            ramp = ramp < 0 ? 0 : ramp > 1 ? 1 : ramp;
+            double u = (double)rm_noise[i] * dexp(-6.91 * t / j->rt) * ramp;
+            j->dot += u * u;
+        }
+        if (!(j->dot > 0 && j->dot <= 1.7976931348623157e308)) return -1;
+        j->sc = dsqrt((j->hi - j->lo) / (48000 / 2) / j->dot);
+        j->i = 0; j->phase = 70;
+        /* fall through */
+    case 70:
+        for (; j->i < n; j->i++) {
+            if (MORE(m, 40)) return 0;
+            int i = j->i;
+            double t = (double)i / 48000.0 - j->predelay, ramp = t / j->fade;
+            ramp = ramp < 0 ? 0 : ramp > 1 ? 1 : ramp;
+            double u = (double)rm_noise[i] * dexp(-6.91 * t / j->rt) * ramp;
+            rm_ir[i] = (float)((double)rm_ir[i] + u * j->a * j->sc);
+        }
+        j->b++; j->phase = 5;
+        goto band;
+    case 8:
+    sum:
+        for (; j->i < n; j->i++) { if (MORE(m, 2)) return 0; rm_h[j->i] += 0.5 * (double)rm_ir[j->i]; }
+        j->ch++; j->phase = 2;
+        goto channel;
+    case 9:
+    out:
+        for (; j->i < n; j->i++) {
+            if (MORE(m, 4)) return 0;
+            double v = rm_h[j->i] * (j->gain * 1073741824.0) + 0.5;
+            if (!(v > -4.6e18)) v = v != v ? 0.0 : -4.6e18;     /* clamp, NaN to 0 */
+            if (v > 4.6e18) v = 4.6e18;
+            int64_t q = (int64_t)v; if ((double)q > v) q--;      /* floor */
+            j->out[j->i] = q;
+        }
+        j->phase = 10;
+        /* fall through */
+    default:
+        return 1;
     }
-    double scale = gain * 1073741824.0;
-    for (int i = 0; i < n; i++) {
-        double v = rm_h[i] * scale + 0.5;
-        if (!(v > -4.6e18)) v = v != v ? 0.0 : -4.6e18;     /* clamp, NaN to 0 */
-        if (v > 4.6e18) v = 4.6e18;
-        int64_t q = (int64_t)v; if ((double)q > v) q--;      /* floor */
-        out[i] = q;
-    }
-    return n;
+}
+/* Builds the impulse response into out (n of them); returns n, or -1. */
+int room_build(const uint8_t *rec, int len, int64_t *out, int cap)
+{
+    static room_job j; meter m = {0, INT64_MAX};
+    if (room_begin(&j, rec, len, out, cap)) return -1;
+    return room_run(&j, &m) == 1 ? j.n : -1;
 }
 
 #ifdef ROOM_MAIN

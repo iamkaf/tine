@@ -26,4 +26,10 @@ int64_t tine_decode(const uint8_t *bank, size_t len, int which, int16_t *out, in
 int64_t tine_start(const uint8_t *bank, size_t len, int which, int16_t *out, int64_t cap, void *work, size_t wsize);
 int tine_step(void *work, int64_t budget);
 
+/* How many samples at the start of out may be played now, while the job goes
+ * on: the render streams, so a game can start the piece at once. A looped
+ * piece's start takes its tail only at the end, so until then out holds it as
+ * on a first play; a tine_step that returns 1 makes it whole (FORMAT.md). */
+int64_t tine_ready(const void *work);
+
 #endif

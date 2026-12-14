@@ -167,6 +167,10 @@ f64: room gain, gain, highpass Hz
 then per event:  ev: frame Δ, kind
 ```
 
+Events come in frame order: every frame Δ but the first is at least 0, so a
+decoder can stream the piece, rendering each event just before the block it
+starts in.
+
 **kind 0, a template:**
 
 ```
@@ -204,7 +208,7 @@ samples and out over `fade out`, `·32768`, rounded half to even and clamped to
 A decoder rejects a bank, and both decoders reject the same banks, when:
 a plane is short, too wide or past the end; a count, index, rate or length
 falls outside the bounds in `src/tine.py`; positions in a list do not strictly
-ascend; a double that must be finite is not; or the room record is truncated
+ascend; events are out of frame order; a double that must be finite is not; or the room record is truncated
 or out of range. Nothing is read outside the bank and nothing is written outside
 the caller's buffers.
 

@@ -65,44 +65,62 @@ static float cv_hr[CV_PMAX][CV_H], cv_hi[CV_PMAX][CV_H], cv_xr[CV_PMAX][CV_H], c
 static double cv_re[CV_N], cv_im[CV_N], cv_tail[CV_B];
 static int cv_parts, cv_p;
 
-/* h: n impulse-response values (exact in double). Returns 0, or -1 if too long. */
-static int cv_load(const double *h, int n)
+/* h: n impulse-response values (exact in double), a part at a time:
+   cv_begin, then cv_part for each part. cv_begin returns the parts, or -1 if too many. */
+static int cv_begin(int n)
 {
     cv_init();
     cv_parts = (n + CV_B - 1) / CV_B;
     if (cv_parts > CV_PMAX) return -1;
-    for (int p = 0; p < cv_parts; p++) {
-        for (int i = 0; i < CV_N; i++) { cv_re[i] = (i < CV_B && p * CV_B + i < n) ? h[p * CV_B + i] : 0; cv_im[i] = 0; }
-        cv_fft(cv_re, cv_im, 0);
-        for (int k = 0; k < CV_H; k++) { cv_hr[p][k] = (float)(cv_re[k] * (1.0 / CV_N)); cv_hi[p][k] = (float)(cv_im[k] * (1.0 / CV_N)); }
-    }
-    for (int p = 0; p < cv_parts; p++) for (int k = 0; k < CV_H; k++) cv_xr[p][k] = cv_xi[p][k] = 0;
     for (int i = 0; i < CV_B; i++) cv_tail[i] = 0;
     cv_p = 0;
-    return 0;
+    return cv_parts;
 }
+static void cv_part(const double *h, int n, int p)
+{
+    for (int i = 0; i < CV_N; i++) { cv_re[i] = (i < CV_B && p * CV_B + i < n) ? h[p * CV_B + i] : 0; cv_im[i] = 0; }
+    cv_fft(cv_re, cv_im, 0);
+    for (int k = 0; k < CV_H; k++) { cv_hr[p][k] = (float)(cv_re[k] * (1.0 / CV_N)); cv_hi[p][k] = (float)(cv_im[k] * (1.0 / CV_N)); cv_xr[p][k] = cv_xi[p][k] = 0; }
+}
+/* A block of x convolved: cv_in, then cv_mac for each part q, then cv_out. */
 static double cv_yr[CV_H], cv_yi[CV_H];
-static void cv_block(const double *x, double *out)
+static void cv_in(const double *x)
 {
     for (int i = 0; i < CV_N; i++) { cv_re[i] = i < CV_B ? x[i] : 0; cv_im[i] = 0; }
     cv_fft(cv_re, cv_im, 0);
     cv_p = (cv_p + cv_parts - 1) % cv_parts;
     for (int k = 0; k < CV_H; k++) { cv_xr[cv_p][k] = (float)cv_re[k]; cv_xi[cv_p][k] = (float)cv_im[k]; cv_yr[k] = cv_yi[k] = 0; }
-    for (int q = 0; q < cv_parts; q++) {
-        const float *xr = cv_xr[(cv_p + q) % cv_parts], *xi = cv_xi[(cv_p + q) % cv_parts], *hr = cv_hr[q], *hi = cv_hi[q];
-        for (int k = 0; k < CV_H; k++) {
-            double a = xr[k], b = xi[k], c = hr[k], d = hi[k];
-            cv_yr[k] = cv_yr[k] + (a * c - b * d);
-            cv_yi[k] = cv_yi[k] + (a * d + b * c);
-        }
+}
+static void cv_mac(int q)
+{
+    const float *xr = cv_xr[(cv_p + q) % cv_parts], *xi = cv_xi[(cv_p + q) % cv_parts], *hr = cv_hr[q], *hi = cv_hi[q];
+    for (int k = 0; k < CV_H; k++) {
+        double a = xr[k], b = xi[k], c = hr[k], d = hi[k];
+        cv_yr[k] = cv_yr[k] + (a * c - b * d);
+        cv_yi[k] = cv_yi[k] + (a * d + b * c);
     }
+}
+static void cv_out(double *out)
+{
     for (int k = 0; k < CV_H; k++) { cv_re[k] = cv_yr[k]; cv_im[k] = cv_yi[k]; }
     for (int k = 1; k < CV_N / 2; k++) { cv_re[CV_N - k] = cv_yr[k]; cv_im[CV_N - k] = -cv_yi[k]; }
     cv_fft(cv_re, cv_im, 1);
     for (int i = 0; i < CV_B; i++) { out[i] = cv_re[i] + cv_tail[i]; cv_tail[i] = cv_re[CV_B + i]; }
 }
-
 #ifdef CONV_MAIN
+static int cv_load(const double *h, int n)
+{
+    if (cv_begin(n) < 0) return -1;
+    for (int p = 0; p < cv_parts; p++) cv_part(h, n, p);
+    return 0;
+}
+static void cv_block(const double *x, double *out)
+{
+    cv_in(x);
+    for (int q = 0; q < cv_parts; q++) cv_mac(q);
+    cv_out(out);
+}
+
 #include <stdio.h>
 int main(int argc, char **argv)
 {

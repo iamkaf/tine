@@ -390,8 +390,10 @@ def piece(r, tpls, info, patches, H):
     if not (0 < frames <= L <= 3600 * S and 0 <= roll < frames and fin >= 0 and fout >= 0 and fin + fout <= frames and nev >= 0): raise BadBank("piece")
     if not (finite(rg) and finite(G) and 0 < hp < S / 2): raise BadBank("piece values")
     dry_s = np.zeros(L); dry_a = np.zeros(L); frame = 0
-    for _ in range(nev):
-        frame += r.get("ev"); kind = r.get("ev")
+    for e in range(nev):
+        d = r.get("ev"); kind = r.get("ev")
+        if e and d < 0: raise BadBank("event order")
+        frame += d
         if not -3600 * S <= frame <= L: raise BadBank("frame")
         if kind == 0:
             x = sampled(r, tpls, info); dst = dry_s

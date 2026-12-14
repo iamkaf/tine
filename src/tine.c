@@ -41,13 +41,6 @@ static void *tine_alloc(tine_ctx *c, size_t n)
 #endif
     return p;
 }
-static double *tine_zeros(tine_ctx *c, size_t n)
-{
-    double *p = (double *)tine_alloc(c, n * sizeof(double));
-    if (p) for (size_t i = 0; i < n; i++) p[i] = 0.0;
-    return p;
-}
-
 /* ---- planes ---- */
 static int64_t get(tine_ctx *c, int k)
 {
@@ -140,86 +133,63 @@ static double curve_at(curve *q, int64_t i)
     return q->B * q->R[j];
 }
 
-/* ---- FFT of a power of two (twiddles by octant, as conv.c) ---- */
-static void fft_tw(double *wc, double *ws, int n)
+/* z_i = A p^i in blocks of 64, one i at a time (as phasor in tine.py) */
+typedef struct { double Rr[64], Ri[64], Pr, Pi, Br, Bi; int64_t i; } phz;
+static void phz_init(phz *z, double Ar, double Ai, double pr, double pi)
 {
-    const double step = 6.283185307179586476925286766559 / n;
-    for (int k = 0; k < n / 2; k++) {
-        int j = k <= n / 4 ? k : n / 2 - k; double cc, ss;
-        if (j <= n / 8) { cc = scos(j * step); ss = ssin(j * step); }
-        else { int m = n / 4 - j; cc = ssin(m * step); ss = scos(m * step); }
-        wc[k] = k <= n / 4 ? cc : -cc; ws[k] = ss;
-    }
+    z->Rr[0] = 1.0; z->Ri[0] = 0.0;
+    for (int j = 1; j < 64; j++) { z->Rr[j] = z->Rr[j - 1] * pr - z->Ri[j - 1] * pi; z->Ri[j] = z->Rr[j - 1] * pi + z->Ri[j - 1] * pr; }
+    z->Pr = z->Rr[63] * pr - z->Ri[63] * pi; z->Pi = z->Rr[63] * pi + z->Ri[63] * pr;
+    z->Br = Ar; z->Bi = Ai; z->i = 0;
 }
-static void fft_n(double *re, double *im, int n, const double *wc, const double *ws, int inverse)
+static void phz_next(phz *z, double *zr, double *zi)
 {
-    for (int i = 0, j = 0; i < n; i++) {             /* bit reversal */
-        if (j > i) { double t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
-        int m = n >> 1;
-        while (m && (j & m)) { j ^= m; m >>= 1; }
-        j |= m;
-    }
-    for (int size = 2; size <= n; size *= 2) {
-        int h = size / 2, step = n / size;
-        for (int s = 0; s < n; s += size)
-            for (int j = 0; j < h; j++) {
-                double wr = wc[j * step], wi = inverse ? ws[j * step] : -ws[j * step];
-                double br = re[s + j + h], bi = im[s + j + h];
-                double tr = wr * br - wi * bi, ti = wr * bi + wi * br;
-                double ar = re[s + j], ai = im[s + j];
-                re[s + j] = ar + tr; im[s + j] = ai + ti;
-                re[s + j + h] = ar - tr; im[s + j + h] = ai - ti;
-            }
-    }
+    int j = (int)(z->i & 63);
+    if (!j && z->i) { double t = z->Br * z->Pr - z->Bi * z->Pi; z->Bi = z->Br * z->Pi + z->Bi * z->Pr; z->Br = t; }
+    *zr = z->Br * z->Rr[j] - z->Bi * z->Ri[j];
+    *zi = z->Br * z->Ri[j] + z->Bi * z->Rr[j];
+    z->i++;
 }
-/* Bluestein for one length: twiddles, chirp and the chirp's transform, kept */
-typedef struct { int n, M; double *wc, *ws, *qs, *qc, *br, *bi, *ar, *ai; } blue;
-static int blue_init(tine_ctx *c, blue *B, int n)
+
+/* ---- FFT of a power of two, a butterfly at a time (twiddles by octant, as conv.c) ---- */
+typedef struct { double *re, *im; const double *wc, *ws; int n, inv, phase, i, jr, size, b; } rfft;
+static void rfft_set(rfft *f, double *re, double *im, int n, const double *wc, const double *ws, int inv)
 {
-    int M = 1; while (M < 2 * n - 1) M *= 2;
-    B->n = n; B->M = M;
-    B->wc = tine_alloc(c, sizeof(double) * (size_t)M / 2); B->ws = tine_alloc(c, sizeof(double) * (size_t)M / 2);
-    B->br = tine_zeros(c, (size_t)M); B->bi = tine_zeros(c, (size_t)M); B->ar = tine_alloc(c, sizeof(double) * (size_t)M); B->ai = tine_alloc(c, sizeof(double) * (size_t)M);
-    B->qs = tine_alloc(c, sizeof(double) * (size_t)n); B->qc = tine_alloc(c, sizeof(double) * (size_t)n);
-    if (c->bad) return 0;
-    fft_tw(B->wc, B->ws, M);
-    for (int m = 0; m < n; m++) {
-        uint64_t r = ((uint64_t)m * (uint64_t)m) % (2 * (uint64_t)n);
-        dsincos((double)r * (TINE_PI / n), &B->qs[m], &B->qc[m]);
-        B->br[m] = B->qc[m]; B->bi[m] = -B->qs[m];
-        if (m) { B->br[M - m] = B->qc[m]; B->bi[M - m] = -B->qs[m]; }
+    f->re = re; f->im = im; f->wc = wc; f->ws = ws; f->n = n; f->inv = inv;
+    f->phase = 0; f->i = 0; f->jr = 0; f->size = 2; f->b = 0;
+}
+static int rfft_run(meter *m, rfft *f)
+{
+    double *re = f->re, *im = f->im; int n = f->n;
+    if (f->phase == 0) {                          /* bit reversal */
+        for (; f->i < n; f->i++) {
+            if (MORE(m, 2)) return 0;
+            int i = f->i, j = f->jr;
+            if (j > i) { double t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+            int k = n >> 1;
+            while (k && (j & k)) { j ^= k; k >>= 1; }
+            f->jr = j | k;
+        }
+        f->phase = 1;
     }
-    fft_n(B->br, B->bi, M, B->wc, B->ws, 0);
+    for (; f->size <= n; f->size *= 2, f->b = 0) {
+        int h = f->size / 2, step = n / f->size, lh = 0;
+        while ((1 << lh) < h) lh++;
+        for (; f->b < n / 2; f->b++) {
+            if (MORE(m, 3)) return 0;
+            int s = (f->b >> lh) * f->size, j = f->b & (h - 1);
+            double wr = f->wc[j * step], wi = f->inv ? f->ws[j * step] : -f->ws[j * step];
+            double br = re[s + j + h], bi = im[s + j + h];
+            double tr = wr * br - wi * bi, ti = wr * bi + wi * br;
+            double ar = re[s + j], ai = im[s + j];
+            re[s + j] = ar + tr; im[s + j] = ai + ti;
+            re[s + j + h] = ar - tr; im[s + j + h] = ai - ti;
+        }
+    }
     return 1;
-}
-/* or + i oi = sum_k z_k e^{+2 pi i k t / n}, t < n */
-static void idft(blue *B, const double *zr, const double *zi, double *or_, double *oi)
-{
-    int n = B->n, M = B->M; double *ar = B->ar, *ai = B->ai;
-    for (int m = 0; m < M; m++) { ar[m] = 0.0; ai[m] = 0.0; }
-    for (int m = 0; m < n; m++) { ar[m] = zr[m] * B->qc[m] - zi[m] * B->qs[m]; ai[m] = zr[m] * B->qs[m] + zi[m] * B->qc[m]; }
-    fft_n(ar, ai, M, B->wc, B->ws, 0);
-    for (int k = 0; k < M; k++) {
-        double Cr = ar[k] * B->br[k] - ai[k] * B->bi[k], Ci = ar[k] * B->bi[k] + ai[k] * B->br[k];
-        ar[k] = Cr; ai[k] = Ci;
-    }
-    fft_n(ar, ai, M, B->wc, B->ws, 1);
-    double sc = 1.0 / M;
-    for (int k = 0; k < n; k++) { double cr = ar[k] * sc, ci = ai[k] * sc; or_[k] = B->qc[k] * cr - B->qs[k] * ci; oi[k] = B->qc[k] * ci + B->qs[k] * cr; }
 }
 
 /* ---- IIR: one biquad, transposed direct form II, double ---- */
-static void biquad(double *x, int n, const double *k, int reverse)
-{
-    double z0 = 0, z1 = 0;
-    for (int ii = 0; ii < n; ii++) {
-        int i = reverse ? n - 1 - ii : ii;
-        double v = x[i], y = k[0] * v + z0;
-        z0 = k[1] * v - k[3] * y + z1;
-        z1 = k[2] * v - k[4] * y;
-        x[i] = y;
-    }
-}
 static void butter2(double fc, int high, double *k)
 {
     double K = dsin(TINE_PI * fc / TINE_S) / dcos(TINE_PI * fc / TINE_S);
@@ -229,183 +199,55 @@ static void butter2(double fc, int high, double *k)
     else { double b0 = K * K * norm; k[0] = b0; k[1] = 2.0 * b0; k[2] = b0; }
     k[3] = a1; k[4] = a2;
 }
+static double biquad1(const double *k, double *z, double v)
+{
+    double y = k[0] * v + z[0];
+    z[0] = k[1] * v - k[3] * y + z[1];
+    z[1] = k[2] * v - k[4] * y;
+    return y;
+}
 
-/* ---- templates ---- */
+/* ---- templates, read ---- */
 typedef struct { float *x; int n, rate, a, b, kind; } tpl;     /* x: the note, kept in float */
 
-static int modal(tine_ctx *c, tpl *t, int synth)
+static int modal_parse(tine_ctx *c, tpl *t)
 {
-    int n = t->n, rate = t->rate;
+    int n = t->n;
     double f0 = getf64(c), B = getf64(c), q = getf64(c), dbs = getf64(c);
     int64_t phb = get(c, P_HDR), s = get(c, P_HDR), cf = get(c, P_HDR), npart = get(c, P_HDR);
     BAD(!(s >= 0 && cf > 0 && s + cf <= n && phb >= 0 && phb <= 16 && npart >= 0 && npart <= 100000));
     BAD(!(fin(f0) && fin(B) && fin(q) && fin(dbs)));
-    if (!synth) {
-        skip(c, P_ATT, s + cf);
-        int64_t k = 0;
-        for (int64_t p = 0; p < npart; p++) {
-            k += get(c, P_K); int64_t J = get(c, P_J);
-            BAD(c->bad || !(k > 0 && k < 100000 && J > 0 && J <= 16));
-            skip(c, P_DECAY, J); skip(c, P_DFREQ, J); skip(c, P_MDB, J); skip(c, P_MPH, J);
-        }
-        return !c->bad;
-    }
-    float *xf = tine_alloc(c, sizeof(float) * (size_t)n);
-    size_t m0 = c->used;
-    double *y = tine_zeros(c, (size_t)n), *xa = tine_alloc(c, sizeof(double) * (size_t)(s + cf));
-    if (c->bad) return 0;
-    int64_t acc = 0;
-    for (int64_t i = 0; i < s + cf; i++) { acc += get(c, P_ATT); xa[i] = (double)acc * q; }
-    int L = (int)(n - s), nb = (L + 63) / 64;
+    skip(c, P_ATT, s + cf);
     int64_t k = 0;
-    size_t mark = c->used;
-    double *br = tine_alloc(c, sizeof(double) * (size_t)nb), *bi = tine_alloc(c, sizeof(double) * (size_t)nb);
-    if (c->bad) return 0;
     for (int64_t p = 0; p < npart; p++) {
         k += get(c, P_K); int64_t J = get(c, P_J);
         BAD(c->bad || !(k > 0 && k < 100000 && J > 0 && J <= 16));
-        double fk = (double)k * f0 * dsqrt(1.0 + B * (double)k * (double)k);
-        for (int64_t j = 0; j < J; j++) {
-            double qd = (double)get(c, P_DECAY), qf = (double)get(c, P_DFREQ), mdb = (double)get(c, P_MDB), mph = (double)get(c, P_MPH);
-            if (c->bad) return 0;
-            double d = dexp(qd * 0.01) / rate;
-            double w = TINE_2PI * (fk + qf * 0.01) / rate;
-            double mag = dexp(mdb * (dbs * TINE_LN10_20)), sp, cp;
-            dsincos(mph * (TINE_2PI / (double)(1 << phb)), &sp, &cp);
-            double wsv = w * (double)s; wsv = wsv - TINE_2PI * dfloor(wsv / TINE_2PI);
-            double ss, cs; dsincos(wsv, &ss, &cs);
-            double Ar = mag * cp, Ai = mag * sp;
-            double Ar2 = Ar * cs - Ai * ss, Ai2 = Ar * ss + Ai * cs;
-            double e = dexp(-d), sw, cw; dsincos(w, &sw, &cw);
-            double pr = e * cw, pi = e * sw;
-            double Rr[64], Ri[64]; Rr[0] = 1.0; Ri[0] = 0.0;
-            for (int m = 1; m < 64; m++) { Rr[m] = Rr[m - 1] * pr - Ri[m - 1] * pi; Ri[m] = Rr[m - 1] * pi + Ri[m - 1] * pr; }
-            double Pr = Rr[63] * pr - Ri[63] * pi, Pi = Rr[63] * pi + Ri[63] * pr;
-            br[0] = Ar2; bi[0] = Ai2;
-            for (int b = 1; b < nb; b++) { br[b] = br[b - 1] * Pr - bi[b - 1] * Pi; bi[b] = br[b - 1] * Pi + bi[b - 1] * Pr; }
-            double *ys = y + s;
-            for (int i = 0; i < L; i++) { int b = i >> 6, m = i & 63; ys[i] = ys[i] + (br[b] * Rr[m] - bi[b] * Ri[m]); }
-        }
+        skip(c, P_DECAY, J); skip(c, P_DFREQ, J); skip(c, P_MDB, J); skip(c, P_MPH, J);
     }
-    c->used = mark;
-    for (int i = 0; i < n; i++) {
-        double w = ((double)i - (double)s) / (double)cf; w = w < 0.0 ? 0.0 : w > 1.0 ? 1.0 : w;
-        double xp = i < s + cf ? xa[i] : 0.0;
-        xf[i] = (float)(xp * (1.0 - w) + y[i] * w);
-    }
-    c->used = m0;
-    t->x = xf;
-    return 1;
+    return !c->bad;
 }
-
-/* lines and noise over N samples, periodic in N */
-static int segment(tine_ctx *c, int N, int rate, const int64_t *bands, int nbands, double dbs, int phb, uint64_t seed, int env, double *out)
+static int segment_parse(tine_ctx *c, int N, int nbands, int env)
 {
     int H = N / 2 + 1;
     int64_t nl = get(c, P_HDR);
     BAD(c->bad || !(nl >= 0 && nl <= H));
-    if (!out) {                                   /* parse only */
-        int64_t bin = 0, last = -1;
-        for (int64_t i = 0; i < nl; i++) { bin += get(c, P_BIN); BAD(c->bad || bin <= last || bin > N / 2); last = bin; }
-        skip(c, P_LDB, nl); skip(c, P_LPH, nl); skip(c, P_NB, nbands - 1);
-        if (env) {
-            int64_t hop = get(c, P_HDR), nf = get(c, P_HDR);
-            BAD(c->bad || !(hop > 0 && nf > 0 && nf <= N / hop + 2));
-            skip(c, P_NE, nf);
-        }
-        return !c->bad;
-    }
-    size_t mark = c->used;
-    double *hr = tine_zeros(c, (size_t)H), *hi = tine_zeros(c, (size_t)H), *nr = tine_zeros(c, (size_t)H), *ni = tine_zeros(c, (size_t)H);
-    uint8_t *taken = tine_alloc(c, (size_t)H);
-    double *zr = tine_alloc(c, sizeof(double) * (size_t)N), *zi = tine_alloc(c, sizeof(double) * (size_t)N), *noise = tine_alloc(c, sizeof(double) * (size_t)N);
-    if (c->bad) return 0;
-    memset(taken, 0, (size_t)H);
     int64_t bin = 0, last = -1;
-    /* the planes hold all bins, then all levels, then all phases */
-    plane pb = c->pl[P_BIN];
-    for (int64_t i = 0; i < nl; i++) { bin += get(c, P_BIN); BAD(c->bad || bin <= last || bin > N / 2); last = bin; taken[bin] = 1; }
-    c->pl[P_BIN] = pb; bin = 0;
-    for (int64_t i = 0; i < nl; i++) {
-        bin += get(c, P_BIN);
-        double mag = dexp((double)get(c, P_LDB) * (dbs * TINE_LN10_20)), ps, pc;
-        dsincos((double)get(c, P_LPH) * (TINE_2PI / (double)(1 << phb)), &ps, &pc);
-        hr[bin] = mag * pc; hi[bin] = mag * ps;
-    }
-    if (c->bad) return 0;
-    taken[0] = 1;
-    /* noise: a level per band, phases from the segment's generator */
-    pcg64 g = {{0, seed}, {0, 0xda3e39cb94b95bdbull}};
-    int64_t qb = 0;
-    for (int bnd = 0; bnd < nbands - 1; bnd++) {
-        qb += get(c, P_NB);
-        int64_t lo = (bands[bnd] * N + rate - 1) / rate, hi_ = (bands[bnd + 1] * N + rate - 1) / rate;
-        if (lo > H) lo = H;
-        if (hi_ > H) hi_ = H;
-        double amp = dexp((double)qb * TINE_LN10_20);
-        for (int64_t k = lo; k < hi_; k++) if (!taken[k]) nr[k] = amp;
-    }
-    if (c->bad) return 0;
-    for (int k = 0; k < H; k++) {
-        double u = (double)(pcg_next(&g) >> 11) * (1.0 / 9007199254740992.0), us, uc;
-        dsincos(u * TINE_2PI, &us, &uc);
-        double a = nr[k]; nr[k] = a * uc; ni[k] = a * us;
-    }
-    /* both spectra hermitian, then one inverse transform: lines + i noise */
-    blue B;
-    if (!blue_init(c, &B, N)) return 0;
-    int top = (N - 1) / 2;
-    for (int k = 0; k < N; k++) {
-        double a = 0, b = 0, g = 0, h = 0;              /* lines a + ib, noise g + ih, as hermitian() */
-        if (k < H) { a = hr[k]; b = hi[k]; g = nr[k]; h = ni[k]; }
-        if (k == 0 || (N % 2 == 0 && k == N / 2)) { b = 0.0; h = 0.0; }
-        if (k >= N - top && k > 0) { a = hr[N - k]; b = -hi[N - k]; g = nr[N - k]; h = -ni[N - k]; }
-        zr[k] = a - h; zi[k] = b + g;
-    }
-    idft(&B, zr, zi, out, noise);
+    for (int64_t i = 0; i < nl; i++) { bin += get(c, P_BIN); BAD(c->bad || bin <= last || bin > N / 2); last = bin; }
+    skip(c, P_LDB, nl); skip(c, P_LPH, nl); skip(c, P_NB, nbands - 1);
     if (env) {
         int64_t hop = get(c, P_HDR), nf = get(c, P_HDR);
         BAD(c->bad || !(hop > 0 && nf > 0 && nf <= N / hop + 2));
-        double *xp = tine_alloc(c, sizeof(double) * (size_t)nf), *ge = tine_alloc(c, sizeof(double) * (size_t)nf);
-        if (c->bad) return 0;
-        int64_t qe = 0;
-        for (int64_t i = 0; i < nf; i++) { qe += get(c, P_NE); xp[i] = (double)(i * hop + hop / 2); ge[i] = dexp((double)qe * TINE_LN10_20); }
-        if (c->bad) return 0;
-        int j = 0;
-        for (int i = 0; i < N; i++) noise[i] = noise[i] * lin((double)i, xp, ge, (int)nf, &j);
+        skip(c, P_NE, nf);
     }
-    for (int i = 0; i < N; i++) out[i] = out[i] + noise[i];
-    c->used = mark;
-    return 1;
+    return !c->bad;
 }
-
-static int looped(tine_ctx *c, tpl *t, const int64_t *bands, int nbands, uint64_t seed, int synth)
+static int looped_parse(tine_ctx *c, tpl *t, int nbands)
 {
     int64_t a = get(c, P_HDR), b = get(c, P_HDR), cf = get(c, P_HDR); double dbs = getf64(c); int64_t phb = get(c, P_HDR);
     BAD(c->bad || !(cf > 0 && a >= 0 && a + cf <= t->n && a < b && b - a >= cf && b - a <= 4 * TINE_S * 4 && phb >= 0 && phb <= 16 && fin(dbs)));
-    int n = t->n, L = (int)(b - a);
     t->a = (int)a; t->b = (int)b;
-    if (!synth) {
-        if (!segment(c, (int)(a + cf), t->rate, bands, nbands, dbs, (int)phb, seed, 1, 0)) return 0;
-        return segment(c, L, t->rate, bands, nbands, dbs, (int)phb, seed + 1, 0, 0);
-    }
-    float *xf = tine_alloc(c, sizeof(float) * (size_t)n);
-    size_t mark = c->used;
-    double *y = tine_alloc(c, sizeof(double) * (size_t)n);
-    double *head = tine_alloc(c, sizeof(double) * (size_t)(a + cf)), *loop = tine_alloc(c, sizeof(double) * (size_t)L);
-    if (c->bad) return 0;
-    if (!segment(c, (int)(a + cf), t->rate, bands, nbands, dbs, (int)phb, seed, 1, head)) return 0;
-    if (!segment(c, L, t->rate, bands, nbands, dbs, (int)phb, seed + 1, 0, loop)) return 0;
-    for (int i = 0; i < n; i++) { int64_t m = ((int64_t)i - a) % L; if (m < 0) m += L; y[i] = loop[m]; }
-    for (int i = 0; i < a + cf; i++) {
-        double w = 1.0;
-        if (i >= a) w = 0.5 + 0.5 * dcos(TINE_PI * (double)(i - a) / (double)cf);
-        y[i] = head[i] + y[i] * (1.0 - w);
-    }
-    for (int i = 0; i < n; i++) xf[i] = (float)y[i];
-    c->used = mark;
-    t->x = xf; t->a = (int)a; t->b = (int)b;
-    return 1;
+    if (!segment_parse(c, (int)(a + cf), nbands, 1)) return 0;
+    return segment_parse(c, (int)(b - a), nbands, 0);
 }
 
 /* ---- the additive patches ---- */
@@ -432,21 +274,6 @@ static int read_patch(tine_ctx *c, patch *p)
     }
     return !c->bad;
 }
-
-/* z_i = A p^i, i < n, in blocks of 64 (zr or zi may be 0) */
-static void phasor(double Ar, double Ai, double pr, double pi, int n, double *zr, double *zi)
-{
-    double Rr[64], Ri[64]; Rr[0] = 1.0; Ri[0] = 0.0;
-    for (int j = 1; j < 64; j++) { Rr[j] = Rr[j - 1] * pr - Ri[j - 1] * pi; Ri[j] = Rr[j - 1] * pi + Ri[j - 1] * pr; }
-    double Pr = Rr[63] * pr - Ri[63] * pi, Pi = Rr[63] * pi + Ri[63] * pr, Br = Ar, Bi = Ai;
-    for (int i = 0; i < n; i += 64) {
-        if (i) { double t = Br * Pr - Bi * Pi; Bi = Br * Pi + Bi * Pr; Br = t; }
-        for (int j = 0; j < 64 && i + j < n; j++) {
-            if (zr) zr[i + j] = Br * Rr[j] - Bi * Ri[j];
-            if (zi) zi[i + j] = Br * Ri[j] + Bi * Rr[j];
-        }
-    }
-}
 static int release_start(double dur, int length)
 {
     double d = dur * 48000.0; int64_t i0 = d < 4e15 ? (int64_t)dfloor(d) : length;
@@ -454,43 +281,8 @@ static int release_start(double dur, int length)
     while (i0 < length && !((double)i0 / 48000.0 - dur > 0.0)) i0++;
     return (int)(i0 < length ? i0 : length);
 }
-/* the note before its tap and velocity gains: x[length], scratch 4 * length */
-static void note(const patch *p, int n, double dur, int length, double *x, double *w)
-{
-    double *zr = w, *zi = w + length, *sa = w + 2 * (size_t)length, *ca = w + 3 * (size_t)length;
-    double f = 440.0 * dexp((double)(n - 69) * TINE_LN2_12);
-    int pm_on = p->pm_depth != 0.0;
-    if (pm_on) {
-        double wa = TINE_2PI * p->pm_rate / 48000.0, f2 = f - TINE_2PI * dfloor(f / TINE_2PI);
-        phasor(dcos(f2), dsin(f2), dcos(wa), dsin(wa), length, 0, zi);
-        for (int i = 0; i < length; i++) dsincos(zi[i] * p->pm_depth, &sa[i], &ca[i]);
-    }
-    for (int i = 0; i < length; i++) x[i] = 0.0;
-    for (int k = 0; k < p->npart; k++) {
-        const partial *q = &p->pt[k];
-        double wk = TINE_2PI * (q->ratio * f) / 48000.0, e = dexp(-q->dec / 48000.0);
-        phasor(q->amp * dcos(q->ph0), q->amp * dsin(q->ph0), e * dcos(wk), e * dsin(wk), length, zr, zi);
-        if (q->pm == 0 || !pm_on) for (int i = 0; i < length; i++) x[i] = x[i] + zi[i];
-        else for (int i = 0; i < length; i++) x[i] = x[i] + (zi[i] * ca[i] + (double)q->pm * (zr[i] * sa[i]));
-    }
-    phasor(1.0, 0.0, dexp(-1.0 / (p->tau * 48000.0)), 0.0, length, zr, 0);
-    phasor(1.0, 0.0, dexp(-p->decay / 48000.0), 0.0, length, zi, 0);
-    for (int i = 0; i < length; i++) { double a = 1.0 - zr[i]; if (p->apow == 2) a = a * a; ca[i] = a * zi[i]; }
-    int i0 = release_start(dur, length);
-    if (i0 < length) {
-        phasor(dexp(-p->release * ((double)i0 / 48000.0 - dur)), 0.0, dexp(-p->release / 48000.0), 0.0, length - i0, zr, 0);
-        for (int i = i0; i < length; i++) ca[i] = ca[i] * zr[i - i0];
-    }
-    double g = p->gain * dpow(440.0 / f, p->tilt);
-    int m = p->fade < length ? p->fade : length;
-    for (int i = 0; i < length; i++) {
-        double y = x[i] * ca[i] * g;
-        if (m > 1 && i >= length - m) y = y * (1.0 - (double)(i - (length - m)) / (double)(m - 1));
-        x[i] = y;
-    }
-}
 
-/* ---- events ---- */
+/* ---- events, read ---- */
 static double cubic(const tpl *t, double pos)
 {
     if (!(pos >= -8.0)) pos = -8.0;          /* and NaN */
@@ -501,81 +293,584 @@ static double cubic(const tpl *t, double pos)
     for (int k = 0; k < 4; k++) { int64_t j = i + k - 1; p[k] = (j >= 0 && j < t->n) ? (double)t->x[j] : 0.0; }
     return p[1] + 0.5 * f * (p[2] - p[0] + f * (2.0 * p[0] - 5.0 * p[1] + 4.0 * p[2] - p[3] + f * (3.0 * (p[1] - p[2]) + p[3] - p[0])));
 }
-
-static int64_t sampled(tine_ctx *c, const tpl *tpls, int nt, double *dst, int64_t frame, int64_t Lp, int render, uint8_t *used)
+/* a template's event, read and checked: its length, and its template in *key */
+static int64_t sampled_parse(tine_ctx *c, int nt, int64_t *key)
 {
-    int64_t key = get(c, P_KEY), length = get(c, P_HDR), pk = get(c, P_HDR);
-    BAD(c->bad || !(key >= 0 && key < nt && length > 0 && length <= 60 * TINE_S && pk >= 0 && pk <= length));
-    if (used) used[key] = 1;
-    const tpl *t = &tpls[key];
+    int64_t k = get(c, P_KEY), length = get(c, P_HDR), pk = get(c, P_HDR);
+    BAD(c->bad || !(k >= 0 && k < nt && length > 0 && length <= 60 * TINE_S && pk >= 0 && pk <= length));
+    *key = k;
     double r0 = getf32(c, P_RATE), p0 = (double)get(c, P_POS0) / 256.0;
     BAD(c->bad || !(fin(r0) && fin(p0)));
-    size_t mark = c->used;
-    double *x = render ? tine_alloc(c, sizeof(double) * (size_t)length) : 0;
-    double *qt = 0, *qc = 0;
     if (pk) {
         BAD(pk < 2);
-        qt = tine_alloc(c, sizeof(double) * (size_t)pk); qc = tine_alloc(c, sizeof(double) * (size_t)pk);
-        if (c->bad) return 0;
-        int64_t at = 0, ac = 0;
-        for (int64_t i = 0; i < pk; i++) { at += get(c, P_PCDT); ac += get(c, P_PCC); qt[i] = (double)(at * 96); qc[i] = (double)ac * 0.25; BAD(c->bad || (i && !(qt[i] > qt[i - 1]))); }
+        int64_t at = 0, last = 0;
+        for (int64_t i = 0; i < pk; i++) { at += get(c, P_PCDT); BAD(c->bad || (i && !(at * 96 > last))); last = at * 96; }
+        skip(c, P_PCC, pk);
     }
-    int64_t tone = get(c, P_TONE); double fc = 0, kk = 0;
-    if (tone) { fc = (double)get(c, P_TONE) * 8.0; kk = (double)get(c, P_TONE) * 0.01; BAD(c->bad || !(fc > 0 && fc < TINE_S / 2)); }
+    int64_t tone = get(c, P_TONE);
+    if (tone) { double fc = (double)get(c, P_TONE) * 8.0; skip(c, P_TONE, 1); BAD(c->bad || !(fc > 0 && fc < TINE_S / 2)); }
     int64_t gn = get(c, P_GN);
     BAD(c->bad || !(gn >= 2 && gn <= 1000000));
-    double *gt = tine_alloc(c, sizeof(double) * (size_t)gn), *gd = tine_alloc(c, sizeof(double) * (size_t)gn);
-    if (c->bad) return 0;
-    int64_t at = 0, ad = 0;
-    for (int64_t i = 0; i < gn; i++) { at += get(c, P_GDT); ad += get(c, P_GDB); gt[i] = (double)(at * 240); gd[i] = (double)ad * 0.1; BAD(c->bad || (i && !(gt[i] > gt[i - 1]))); }
-    if (!render) { c->used = mark; return length; }
-    double acc = 0.0; curve qp, qg;
-    if (pk) curve_init(&qp, qt, qc, (int)pk, TINE_LN2_1200);
-    curve_init(&qg, gt, gd, (int)gn, TINE_LN10_20);
-    double fa = (double)t->a, fb = (double)t->b, Lf = (double)(t->b - t->a);
-    for (int64_t i = 0; i < length; i++) {
-        if (i && pk) acc = acc + r0 * curve_at(&qp, i - 1);
-        double p = pk ? (i ? p0 + acc : p0) : p0 + (double)i * r0;
-        if (t->b > t->a && p >= fb) {
-            double d = p - fb, kq = dfloor(d / Lf), m = d - kq * Lf;
-            if (m < 0.0) m = m + Lf; else if (m >= Lf) m = m - Lf;
-            p = fa + m;
-        }
-        x[i] = cubic(t, p);
-    }
-    if (tone) {
-        double k[5]; butter2(fc, 0, k);
-        double *lo = tine_alloc(c, sizeof(double) * (size_t)length);
-        if (c->bad) return 0;
-        for (int64_t i = 0; i < length; i++) lo[i] = x[i];
-        biquad(lo, (int)length, k, 0); biquad(lo, (int)length, k, 1);
-        for (int64_t i = 0; i < length; i++) x[i] = lo[i] + (x[i] - lo[i]) * kk;
-    }
-    for (int64_t i = 0; i < length; i++) {
-        double y = x[i] * curve_at(&qg, i);
-        int64_t o = frame + i;
-        if (o >= 0 && o < Lp) dst[o] = dst[o] + y;
-    }
-    c->used = mark;
-    return length;
+    int64_t at = 0, last = 0;
+    for (int64_t i = 0; i < gn; i++) { at += get(c, P_GDT); BAD(c->bad || (i && !(at * 240 > last))); last = at * 240; }
+    skip(c, P_GDB, gn);
+    return c->bad ? 0 : length;
 }
 
-/* ---- pieces, a step at a time ---- */
+/* ---- templates, made a step at a time ---- */
+/* lines and noise over N samples, periodic in N, into out */
+typedef struct {
+    int N, H, rate, nbands, env, phb, phase, i, bnd; uint64_t seed;
+    const int64_t *bands; double dbs, *out;
+    double *hr, *hi, *nr, *ni, *zr, *zi, *noise; uint8_t *taken;
+    int64_t nl, bin, qb, hop, nf; plane pb; pcg64 g;
+    int M; double *wc, *ws, *qs, *qc, *br, *bi, *ar, *ai; rfft f;
+    double *xp, *ge; int jl;
+    size_t mark;
+} seg;
+static void seg_set(seg *s, int N, int rate, const int64_t *bands, int nbands, double dbs, int phb, uint64_t seed, int env, double *out)
+{
+    s->N = N; s->H = N / 2 + 1; s->rate = rate; s->bands = bands; s->nbands = nbands; s->dbs = dbs; s->phb = phb;
+    s->seed = seed; s->env = env; s->out = out; s->phase = 0;
+}
+static int seg_run(tine_ctx *c, meter *m, seg *s)
+{
+    int N = s->N, H = s->H;
+    switch (s->phase) {
+    case 0:
+        s->nl = get(c, P_HDR);
+        s->mark = c->used;
+        s->hr = tine_alloc(c, sizeof(double) * (size_t)H); s->hi = tine_alloc(c, sizeof(double) * (size_t)H);
+        s->nr = tine_alloc(c, sizeof(double) * (size_t)H); s->ni = tine_alloc(c, sizeof(double) * (size_t)H);
+        s->taken = tine_alloc(c, (size_t)H);
+        s->zr = tine_alloc(c, sizeof(double) * (size_t)N); s->zi = tine_alloc(c, sizeof(double) * (size_t)N);
+        s->noise = tine_alloc(c, sizeof(double) * (size_t)N);
+        if (c->bad) return -1;
+        s->i = 0; s->phase = 1;
+        /* fall through */
+    case 1:                                       /* clear */
+        for (; s->i < H; s->i++) {
+            if (MORE(m, 3)) return 0;
+            s->hr[s->i] = 0; s->hi[s->i] = 0; s->nr[s->i] = 0; s->ni[s->i] = 0; s->taken[s->i] = 0;
+        }
+        s->pb = c->pl[P_BIN]; s->bin = 0; s->i = 0; s->phase = 2;
+        /* fall through */
+    case 2:                                       /* the planes hold all bins, then all levels, then all phases */
+        for (; s->i < s->nl; s->i++) {
+            if (MORE(m, 4)) return 0;
+            s->bin += get(c, P_BIN); s->taken[s->bin] = 1;
+        }
+        c->pl[P_BIN] = s->pb; s->bin = 0; s->i = 0; s->phase = 3;
+        /* fall through */
+    case 3:
+        for (; s->i < s->nl; s->i++) {
+            if (MORE(m, 120)) return 0;
+            s->bin += get(c, P_BIN);
+            double mag = dexp((double)get(c, P_LDB) * (s->dbs * TINE_LN10_20)), ps, pc;
+            dsincos((double)get(c, P_LPH) * (TINE_2PI / (double)(1 << s->phb)), &ps, &pc);
+            s->hr[s->bin] = mag * pc; s->hi[s->bin] = mag * ps;
+        }
+        s->taken[0] = 1;
+        s->qb = 0; s->bnd = 0; s->phase = 4;
+        /* fall through */
+    case 4:                                       /* noise: a level per band */
+        for (; s->bnd < s->nbands - 1; s->bnd++) {
+            int64_t lo = (s->bands[s->bnd] * N + s->rate - 1) / s->rate, hi_ = (s->bands[s->bnd + 1] * N + s->rate - 1) / s->rate;
+            if (lo > H) lo = H;
+            if (hi_ > H) hi_ = H;
+            if (MORE(m, 60 + (hi_ > lo ? hi_ - lo : 0))) return 0;
+            s->qb += get(c, P_NB);
+            double amp = dexp((double)s->qb * TINE_LN10_20);
+            for (int64_t k = lo; k < hi_; k++) if (!s->taken[k]) s->nr[k] = amp;
+        }
+        s->g.s.hi = 0; s->g.s.lo = s->seed; s->g.inc.hi = 0; s->g.inc.lo = 0xda3e39cb94b95bdbull;
+        s->i = 0; s->phase = 5;
+        /* fall through */
+    case 5:                                       /* and phases from the segment's generator */
+        for (; s->i < H; s->i++) {
+            if (MORE(m, 80)) return 0;
+            double u = (double)(pcg_next(&s->g) >> 11) * (1.0 / 9007199254740992.0), us, uc;
+            dsincos(u * TINE_2PI, &us, &uc);
+            double a = s->nr[s->i]; s->nr[s->i] = a * uc; s->ni[s->i] = a * us;
+        }
+        /* Bluestein for N: twiddles, chirp and the chirp's transform */
+        s->M = 1; while (s->M < 2 * N - 1) s->M *= 2;
+        {
+            size_t M = (size_t)s->M;
+            s->wc = tine_alloc(c, sizeof(double) * M / 2); s->ws = tine_alloc(c, sizeof(double) * M / 2);
+            s->br = tine_alloc(c, sizeof(double) * M); s->bi = tine_alloc(c, sizeof(double) * M);
+            s->ar = tine_alloc(c, sizeof(double) * M); s->ai = tine_alloc(c, sizeof(double) * M);
+            s->qs = tine_alloc(c, sizeof(double) * (size_t)N); s->qc = tine_alloc(c, sizeof(double) * (size_t)N);
+        }
+        if (c->bad) return -1;
+        s->i = 0; s->phase = 6;
+        /* fall through */
+    case 6:
+        for (; s->i < s->M / 2; s->i++) {
+            if (MORE(m, 40)) return 0;
+            int n = s->M, k = s->i, j = k <= n / 4 ? k : n / 2 - k; double cc, ss;
+            const double step = 6.283185307179586476925286766559 / n;
+            if (j <= n / 8) { cc = scos(j * step); ss = ssin(j * step); }
+            else { int q = n / 4 - j; cc = ssin(q * step); ss = scos(q * step); }
+            s->wc[k] = k <= n / 4 ? cc : -cc; s->ws[k] = ss;
+        }
+        s->i = 0; s->phase = 7;
+        /* fall through */
+    case 7:
+        for (; s->i < s->M; s->i++) {
+            if (MORE(m, 2)) return 0;
+            s->br[s->i] = 0.0; s->bi[s->i] = 0.0;
+        }
+        s->i = 0; s->phase = 8;
+        /* fall through */
+    case 8:
+        for (; s->i < N; s->i++) {
+            if (MORE(m, 80)) return 0;
+            int k = s->i;
+            uint64_t r = ((uint64_t)k * (uint64_t)k) % (2 * (uint64_t)N);
+            dsincos((double)r * (TINE_PI / N), &s->qs[k], &s->qc[k]);
+            s->br[k] = s->qc[k]; s->bi[k] = -s->qs[k];
+            if (k) { s->br[s->M - k] = s->qc[k]; s->bi[s->M - k] = -s->qs[k]; }
+        }
+        rfft_set(&s->f, s->br, s->bi, s->M, s->wc, s->ws, 0); s->phase = 9;
+        /* fall through */
+    case 9:
+        if (!rfft_run(m, &s->f)) return 0;
+        s->i = 0; s->phase = 10;
+        /* fall through */
+    case 10:                                      /* both spectra hermitian: lines + i noise */
+        for (; s->i < N; s->i++) {
+            if (MORE(m, 6)) return 0;
+            int k = s->i, top = (N - 1) / 2;
+            double a = 0, b = 0, g = 0, h = 0;
+            if (k < H) { a = s->hr[k]; b = s->hi[k]; g = s->nr[k]; h = s->ni[k]; }
+            if (k == 0 || (N % 2 == 0 && k == N / 2)) { b = 0.0; h = 0.0; }
+            if (k >= N - top && k > 0) { a = s->hr[N - k]; b = -s->hi[N - k]; g = s->nr[N - k]; h = -s->ni[N - k]; }
+            s->zr[k] = a - h; s->zi[k] = b + g;
+        }
+        s->i = 0; s->phase = 11;
+        /* fall through */
+    case 11:                                      /* the inverse transform, Bluestein's */
+        for (; s->i < s->M; s->i++) {
+            if (MORE(m, 4)) return 0;
+            int k = s->i;
+            if (k < N) { s->ar[k] = s->zr[k] * s->qc[k] - s->zi[k] * s->qs[k]; s->ai[k] = s->zr[k] * s->qs[k] + s->zi[k] * s->qc[k]; }
+            else { s->ar[k] = 0.0; s->ai[k] = 0.0; }
+        }
+        rfft_set(&s->f, s->ar, s->ai, s->M, s->wc, s->ws, 0); s->phase = 12;
+        /* fall through */
+    case 12:
+        if (!rfft_run(m, &s->f)) return 0;
+        s->i = 0; s->phase = 13;
+        /* fall through */
+    case 13:
+        for (; s->i < s->M; s->i++) {
+            if (MORE(m, 4)) return 0;
+            int k = s->i;
+            double Cr = s->ar[k] * s->br[k] - s->ai[k] * s->bi[k], Ci = s->ar[k] * s->bi[k] + s->ai[k] * s->br[k];
+            s->ar[k] = Cr; s->ai[k] = Ci;
+        }
+        rfft_set(&s->f, s->ar, s->ai, s->M, s->wc, s->ws, 1); s->phase = 14;
+        /* fall through */
+    case 14:
+        if (!rfft_run(m, &s->f)) return 0;
+        s->i = 0; s->phase = 15;
+        /* fall through */
+    case 15:
+        for (; s->i < N; s->i++) {
+            if (MORE(m, 4)) return 0;
+            int k = s->i; double sc = 1.0 / s->M;
+            double cr = s->ar[k] * sc, ci = s->ai[k] * sc;
+            s->out[k] = s->qc[k] * cr - s->qs[k] * ci; s->noise[k] = s->qc[k] * ci + s->qs[k] * cr;
+        }
+        s->phase = 16;
+        /* fall through */
+    case 16:                                      /* the head's noise under its envelope */
+        if (s->env) {
+            s->hop = get(c, P_HDR); s->nf = get(c, P_HDR);
+            s->xp = tine_alloc(c, sizeof(double) * (size_t)s->nf); s->ge = tine_alloc(c, sizeof(double) * (size_t)s->nf);
+            if (c->bad) return -1;
+            s->qb = 0; s->i = 0; s->phase = 17;
+        } else { s->i = 0; s->phase = 19; return seg_run(c, m, s); }
+        /* fall through */
+    case 17:
+        for (; s->i < s->nf; s->i++) {
+            if (MORE(m, 40)) return 0;
+            s->qb += get(c, P_NE); s->xp[s->i] = (double)(s->i * s->hop + s->hop / 2); s->ge[s->i] = dexp((double)s->qb * TINE_LN10_20);
+        }
+        s->i = 0; s->jl = 0; s->phase = 18;
+        /* fall through */
+    case 18:
+        for (; s->i < N; s->i++) {
+            if (MORE(m, 8)) return 0;
+            s->noise[s->i] = s->noise[s->i] * lin((double)s->i, s->xp, s->ge, (int)s->nf, &s->jl);
+        }
+        s->i = 0; s->phase = 19;
+        /* fall through */
+    case 19:
+        for (; s->i < N; s->i++) {
+            if (MORE(m, 2)) return 0;
+            s->out[s->i] = s->out[s->i] + s->noise[s->i];
+        }
+        c->used = s->mark;
+        s->phase = 20;
+        /* fall through */
+    default:
+        return 1;
+    }
+}
+
+/* a template, made into t->x (its floats, already placed) */
+typedef struct {
+    tpl *t; int phase, kind; int64_t i;
+    /* modal */
+    double f0, B, q, dbs, fk, Rr[64], Ri[64]; int64_t phb, s, cf, npart, p, k, J, jc, acc; int L, nb;
+    double *y, *xa, *br, *bi;
+    /* looped */
+    int64_t a, b; double *head, *loop; seg sg;
+    size_t mark;
+} tsyn;
+static int tsyn_run(tine_ctx *c, meter *m, tsyn *z, const int64_t *bands, int nbands, uint64_t seed)
+{
+    tpl *t = z->t; int n = t->n;
+    if (z->kind == 0) switch (z->phase) {
+    case 0:
+        z->f0 = getf64(c); z->B = getf64(c); z->q = getf64(c); z->dbs = getf64(c);
+        z->phb = get(c, P_HDR); z->s = get(c, P_HDR); z->cf = get(c, P_HDR); z->npart = get(c, P_HDR);
+        z->mark = c->used;
+        z->y = tine_alloc(c, sizeof(double) * (size_t)n); z->xa = tine_alloc(c, sizeof(double) * (size_t)(z->s + z->cf));
+        z->L = (int)(n - z->s); z->nb = (z->L + 63) / 64;
+        z->br = tine_alloc(c, sizeof(double) * (size_t)z->nb); z->bi = tine_alloc(c, sizeof(double) * (size_t)z->nb);
+        if (c->bad) return -1;
+        z->i = 0; z->phase = 1;
+        /* fall through */
+    case 1:
+        for (; z->i < n; z->i++) { if (MORE(m, 1)) return 0; z->y[z->i] = 0.0; }
+        z->acc = 0; z->i = 0; z->phase = 2;
+        /* fall through */
+    case 2:                                       /* the attack */
+        for (; z->i < z->s + z->cf; z->i++) { if (MORE(m, 3)) return 0; z->acc += get(c, P_ATT); z->xa[z->i] = (double)z->acc * z->q; }
+        z->p = 0; z->k = 0; z->phase = 3;
+        /* fall through */
+    case 3:
+    partial:
+        if (z->p == z->npart) { z->i = 0; z->phase = 6; return tsyn_run(c, m, z, bands, nbands, seed); }
+        if (MORE(m, 20)) return 0;
+        z->k += get(c, P_K); z->J = get(c, P_J);
+        z->fk = (double)z->k * z->f0 * dsqrt(1.0 + z->B * (double)z->k * (double)z->k);
+        z->jc = 0; z->phase = 4;
+        /* fall through */
+    case 4:
+    component:
+        if (z->jc == z->J) { z->p++; z->phase = 3; goto partial; }
+        if (MORE(m, 600 + 4 * (int64_t)z->nb)) return 0;
+        {
+            int rate = t->rate;
+            double qd = (double)get(c, P_DECAY), qf = (double)get(c, P_DFREQ), mdb = (double)get(c, P_MDB), mph = (double)get(c, P_MPH);
+            double d = dexp(qd * 0.01) / rate;
+            double w = TINE_2PI * (z->fk + qf * 0.01) / rate;
+            double mag = dexp(mdb * (z->dbs * TINE_LN10_20)), sp, cp;
+            dsincos(mph * (TINE_2PI / (double)(1 << z->phb)), &sp, &cp);
+            double wsv = w * (double)z->s; wsv = wsv - TINE_2PI * dfloor(wsv / TINE_2PI);
+            double ss, cs; dsincos(wsv, &ss, &cs);
+            double Ar = mag * cp, Ai = mag * sp;
+            double Ar2 = Ar * cs - Ai * ss, Ai2 = Ar * ss + Ai * cs;
+            double e = dexp(-d), sw, cw; dsincos(w, &sw, &cw);
+            double pr = e * cw, pi = e * sw;
+            z->Rr[0] = 1.0; z->Ri[0] = 0.0;
+            for (int q = 1; q < 64; q++) { z->Rr[q] = z->Rr[q - 1] * pr - z->Ri[q - 1] * pi; z->Ri[q] = z->Rr[q - 1] * pi + z->Ri[q - 1] * pr; }
+            double Pr = z->Rr[63] * pr - z->Ri[63] * pi, Pi = z->Rr[63] * pi + z->Ri[63] * pr;
+            z->br[0] = Ar2; z->bi[0] = Ai2;
+            for (int b = 1; b < z->nb; b++) { z->br[b] = z->br[b - 1] * Pr - z->bi[b - 1] * Pi; z->bi[b] = z->br[b - 1] * Pi + z->bi[b - 1] * Pr; }
+        }
+        z->i = 0; z->phase = 5;
+        /* fall through */
+    case 5:
+        {
+            double *ys = z->y + z->s;
+            for (; z->i < z->L; z->i++) {
+                if (MORE(m, 3)) return 0;
+                int i = (int)z->i, b = i >> 6, q = i & 63;
+                ys[i] = ys[i] + (z->br[b] * z->Rr[q] - z->bi[b] * z->Ri[q]);
+            }
+        }
+        z->jc++; z->phase = 4;
+        goto component;
+    case 6:                                       /* the attack under, then the model */
+        for (; z->i < n; z->i++) {
+            if (MORE(m, 6)) return 0;
+            int i = (int)z->i;
+            double w = ((double)i - (double)z->s) / (double)z->cf; w = w < 0.0 ? 0.0 : w > 1.0 ? 1.0 : w;
+            double xp = i < z->s + z->cf ? z->xa[i] : 0.0;
+            t->x[i] = (float)(xp * (1.0 - w) + z->y[i] * w);
+        }
+        c->used = z->mark; z->phase = 7;
+        /* fall through */
+    default:
+        return 1;
+    }
+    switch (z->phase) {                           /* looped */
+    case 0: {
+        z->a = get(c, P_HDR); z->b = get(c, P_HDR); z->cf = get(c, P_HDR); z->dbs = getf64(c); z->phb = get(c, P_HDR);
+        z->mark = c->used;
+        z->y = tine_alloc(c, sizeof(double) * (size_t)n);
+        z->head = tine_alloc(c, sizeof(double) * (size_t)(z->a + z->cf)); z->loop = tine_alloc(c, sizeof(double) * (size_t)(z->b - z->a));
+        if (c->bad) return -1;
+        seg_set(&z->sg, (int)(z->a + z->cf), t->rate, bands, nbands, z->dbs, (int)z->phb, seed, 1, z->head);
+        z->phase = 1;
+    }
+        /* fall through */
+    case 1: {
+        int r = seg_run(c, m, &z->sg);
+        if (r <= 0) return r;
+        seg_set(&z->sg, (int)(z->b - z->a), t->rate, bands, nbands, z->dbs, (int)z->phb, seed + 1, 0, z->loop);
+        z->phase = 2;
+    }
+        /* fall through */
+    case 2: {
+        int r = seg_run(c, m, &z->sg);
+        if (r <= 0) return r;
+        z->i = 0; z->phase = 3;
+    }
+        /* fall through */
+    case 3:                                       /* the loop repeated */
+        for (; z->i < n; z->i++) {
+            if (MORE(m, 4)) return 0;
+            int64_t L = z->b - z->a, q = (z->i - z->a) % L; if (q < 0) q += L;
+            z->y[z->i] = z->loop[q];
+        }
+        z->i = 0; z->phase = 4;
+        /* fall through */
+    case 4:                                       /* under the head */
+        for (; z->i < z->a + z->cf; z->i++) {
+            if (MORE(m, 60)) return 0;
+            int64_t i = z->i; double w = 1.0;
+            if (i >= z->a) w = 0.5 + 0.5 * dcos(TINE_PI * (double)(i - z->a) / (double)z->cf);
+            z->y[i] = z->head[i] + z->y[i] * (1.0 - w);
+        }
+        z->i = 0; z->phase = 5;
+        /* fall through */
+    case 5:
+        for (; z->i < n; z->i++) { if (MORE(m, 1)) return 0; t->x[z->i] = (float)z->y[z->i]; }
+        c->used = z->mark; z->phase = 6;
+        /* fall through */
+    default:
+        return 1;
+    }
+}
+
+/* ---- events, rendered a step at a time ---- */
+/* a template's event, added into dst: a ring of W samples (W a power of two) */
+typedef struct {
+    int phase; int64_t i, length, pk, tone, gn, at, ac, frame, L, W; const tpl *t;
+    double r0, p0, fc, kk, acc, z[2], k[5];
+    double *x, *lo, *qt, *qc, *gt, *gd, *dst;
+    curve qp, qg; size_t mark;
+} sev;
+static int sev_run(tine_ctx *c, meter *m, sev *e, const tpl *tpls)
+{
+    switch (e->phase) {
+    case 0:
+        e->t = &tpls[get(c, P_KEY)];
+        e->length = get(c, P_HDR); e->pk = get(c, P_HDR);
+        e->r0 = getf32(c, P_RATE); e->p0 = (double)get(c, P_POS0) / 256.0;
+        e->mark = c->used;
+        e->x = tine_alloc(c, sizeof(double) * (size_t)e->length);
+        if (e->pk) { e->qt = tine_alloc(c, sizeof(double) * (size_t)e->pk); e->qc = tine_alloc(c, sizeof(double) * (size_t)e->pk); }
+        if (c->bad) return -1;
+        e->i = 0; e->at = 0; e->ac = 0; e->phase = 1;
+        /* fall through */
+    case 1:                                       /* the pitch's points */
+        for (; e->i < e->pk; e->i++) {
+            if (MORE(m, 4)) return 0;
+            e->at += get(c, P_PCDT); e->ac += get(c, P_PCC);
+            e->qt[e->i] = (double)(e->at * 96); e->qc[e->i] = (double)e->ac * 0.25;
+        }
+        e->tone = get(c, P_TONE);
+        if (e->tone) { e->fc = (double)get(c, P_TONE) * 8.0; e->kk = (double)get(c, P_TONE) * 0.01; }
+        e->gn = get(c, P_GN);
+        e->gt = tine_alloc(c, sizeof(double) * (size_t)e->gn); e->gd = tine_alloc(c, sizeof(double) * (size_t)e->gn);
+        if (c->bad) return -1;
+        e->i = 0; e->at = 0; e->ac = 0; e->phase = 2;
+        /* fall through */
+    case 2:                                       /* the gain's */
+        for (; e->i < e->gn; e->i++) {
+            if (MORE(m, 4)) return 0;
+            e->at += get(c, P_GDT); e->ac += get(c, P_GDB);
+            e->gt[e->i] = (double)(e->at * 240); e->gd[e->i] = (double)e->ac * 0.1;
+        }
+        if (e->pk) curve_init(&e->qp, e->qt, e->qc, (int)e->pk, TINE_LN2_1200);
+        curve_init(&e->qg, e->gt, e->gd, (int)e->gn, TINE_LN10_20);
+        e->i = 0; e->acc = 0.0; e->phase = 3;
+        /* fall through */
+    case 3: {                                     /* the template, read at its positions */
+        const tpl *t = e->t;
+        double fa = (double)t->a, fb = (double)t->b, Lf = (double)(t->b - t->a);
+        for (; e->i < e->length; e->i++) {
+            if (MORE(m, 20)) return 0;
+            int64_t i = e->i;
+            if (i && e->pk) e->acc = e->acc + e->r0 * curve_at(&e->qp, i - 1);
+            double p = e->pk ? (i ? e->p0 + e->acc : e->p0) : e->p0 + (double)i * e->r0;
+            if (t->b > t->a && p >= fb) {
+                double d = p - fb, kq = dfloor(d / Lf), q = d - kq * Lf;
+                if (q < 0.0) q = q + Lf; else if (q >= Lf) q = q - Lf;
+                p = fa + q;
+            }
+            e->x[i] = cubic(t, p);
+        }
+        e->i = 0;
+        if (!e->tone) { e->phase = 7; break; }
+        butter2(e->fc, 0, e->k);
+        e->lo = tine_alloc(c, sizeof(double) * (size_t)e->length);
+        if (c->bad) return -1;
+        e->z[0] = e->z[1] = 0; e->phase = 4;
+    }
+        /* fall through */
+    case 4:                                       /* the tone filter, forwards */
+        for (; e->i < e->length; e->i++) { if (MORE(m, 4)) return 0; e->lo[e->i] = biquad1(e->k, e->z, e->x[e->i]); }
+        e->z[0] = e->z[1] = 0; e->i = e->length - 1; e->phase = 5;
+        /* fall through */
+    case 5:                                       /* and back */
+        for (; e->i >= 0; e->i--) { if (MORE(m, 4)) return 0; e->lo[e->i] = biquad1(e->k, e->z, e->lo[e->i]); }
+        e->i = 0; e->phase = 6;
+        /* fall through */
+    case 6:
+        for (; e->i < e->length; e->i++) { if (MORE(m, 2)) return 0; e->x[e->i] = e->lo[e->i] + (e->x[e->i] - e->lo[e->i]) * e->kk; }
+        e->i = 0; e->phase = 7;
+        break;
+    }
+    if (e->phase == 7) {                          /* under the gain, into the ring */
+        for (; e->i < e->length; e->i++) {
+            if (MORE(m, 6)) return 0;
+            double y = e->x[e->i] * curve_at(&e->qg, e->i);
+            int64_t o = e->frame + e->i;
+            if (o >= 0 && o < e->L) e->dst[o & (e->W - 1)] = e->dst[o & (e->W - 1)] + y;
+        }
+        c->used = e->mark; e->phase = 8;
+    }
+    return 1;
+}
+
+/* a patch's note: made into the cache (unless it is there), then added into dst under its tap */
+typedef struct {
+    int phase, pm_on, i0, fm; int64_t i, length, k, pi, n, v, tap, dq, frame, L, W;
+    double f, g, *sa, *ca, *dst; phz za, zb, zc; size_t mark;
+} nev;
+static int nev_run(tine_ctx *c, meter *m, nev *e, const patch *pats, double *x, int64_t *key)
+{
+    const patch *p = &pats[e->pi];
+    int64_t length = e->length;
+    switch (e->phase) {
+    case 0:
+        if (key[0] == e->pi && key[1] == e->n && key[2] == e->dq && key[3] == length) { e->i = 0; e->phase = 7; break; }
+        key[0] = -1;
+        e->mark = c->used;
+        e->f = 440.0 * dexp((double)(e->n - 69) * TINE_LN2_12);
+        e->pm_on = p->pm_depth != 0.0;
+        if (e->pm_on) {
+            e->sa = tine_alloc(c, sizeof(double) * (size_t)length); e->ca = tine_alloc(c, sizeof(double) * (size_t)length);
+            if (c->bad) return -1;
+            double wa = TINE_2PI * p->pm_rate / 48000.0, f2 = e->f - TINE_2PI * dfloor(e->f / TINE_2PI);
+            phz_init(&e->za, dcos(f2), dsin(f2), dcos(wa), dsin(wa));
+        }
+        e->i = 0; e->phase = 1;
+        /* fall through */
+    case 1:                                       /* the phase modulation */
+        if (e->pm_on)
+            for (; e->i < length; e->i++) {
+                if (MORE(m, 40)) return 0;
+                double zr, zi; phz_next(&e->za, &zr, &zi);
+                dsincos(zi * p->pm_depth, &e->sa[e->i], &e->ca[e->i]);
+            }
+        e->i = 0; e->phase = 2;
+        /* fall through */
+    case 2:
+        for (; e->i < length; e->i++) { if (MORE(m, 1)) return 0; x[e->i] = 0.0; }
+        e->k = 0; e->phase = 3;
+        /* fall through */
+    case 3:
+    partial:
+        if (e->k == p->npart) { e->phase = 5; goto envelope; }
+        {
+            const partial *q = &p->pt[e->k];
+            double wk = TINE_2PI * (q->ratio * e->f) / 48000.0, ex = dexp(-q->dec / 48000.0);
+            phz_init(&e->zb, q->amp * dcos(q->ph0), q->amp * dsin(q->ph0), ex * dcos(wk), ex * dsin(wk));
+        }
+        e->i = 0; e->phase = 4;
+        /* fall through */
+    case 4: {                                     /* a partial */
+        const partial *q = &p->pt[e->k];
+        int plain = q->pm == 0 || !e->pm_on;
+        for (; e->i < length; e->i++) {
+            if (MORE(m, 5)) return 0;
+            int64_t i = e->i; double zr, zi; phz_next(&e->zb, &zr, &zi);
+            if (plain) x[i] = x[i] + zi;
+            else x[i] = x[i] + (zi * e->ca[i] + (double)q->pm * (zr * e->sa[i]));
+        }
+        e->k++; e->phase = 3;
+        goto partial;
+    }
+    case 5:
+    envelope: {
+        double dur = (double)e->dq / (16.0 * TINE_S);
+        phz_init(&e->za, 1.0, 0.0, dexp(-1.0 / (p->tau * 48000.0)), 0.0);
+        phz_init(&e->zb, 1.0, 0.0, dexp(-p->decay / 48000.0), 0.0);
+        e->i0 = release_start(dur, (int)length);
+        if (e->i0 < length) phz_init(&e->zc, dexp(-p->release * ((double)e->i0 / 48000.0 - dur)), 0.0, dexp(-p->release / 48000.0), 0.0);
+        e->g = p->gain * dpow(440.0 / e->f, p->tilt);
+        e->fm = p->fade < length ? p->fade : (int)length;
+        e->i = 0; e->phase = 6;
+    }
+        /* fall through */
+    case 6:                                       /* its envelope, gain and fade */
+        for (; e->i < length; e->i++) {
+            if (MORE(m, 8)) return 0;
+            int64_t i = e->i; double ar, ai, dr, di;
+            phz_next(&e->za, &ar, &ai); phz_next(&e->zb, &dr, &di);
+            double a = 1.0 - ar; if (p->apow == 2) a = a * a;
+            double env = a * dr;
+            if (i >= e->i0) { double rr, ri; phz_next(&e->zc, &rr, &ri); env = env * rr; }
+            double y = x[i] * env * e->g;
+            if (e->fm > 1 && i >= length - e->fm) y = y * (1.0 - (double)(i - (length - e->fm)) / (double)(e->fm - 1));
+            x[i] = y;
+        }
+        c->used = e->mark;
+        key[0] = e->pi; key[1] = e->n; key[2] = e->dq; key[3] = length;
+        e->i = 0; e->phase = 7;
+        break;
+    }
+    if (e->phase == 7) {                          /* under its tap, into the ring */
+        double gv = p->taps[e->tap] * dpow((double)e->v / p->vref, p->vexp) * p->part;
+        for (; e->i < length; e->i++) {
+            if (MORE(m, 3)) return 0;
+            int64_t o = e->frame + e->i;
+            if (o >= 0 && o < e->L) e->dst[o & (e->W - 1)] = e->dst[o & (e->W - 1)] + x[e->i] * gv;
+        }
+        e->phase = 8;
+    }
+    return 1;
+}
+
+/* ---- pieces, streamed a block at a time ----
+ * Events come in frame order. Before block k is filtered and convolved, every
+ * event that starts before its end is added into two rings (templates' and
+ * notes'), each W >= the block + the longest event; a template is made just
+ * before its first event. A looped piece's start takes its tail at the end,
+ * so out holds the start unfolded until then (tine_ready). */
 typedef struct {
     tine_ctx c;
-    int stage, which;
+    int stage, sub, which, task;
     int64_t nt, nb, npt;
-    int64_t *bands; tpl *tpls; plane (*snap)[P_COUNT]; uint8_t *used; patch *pats;
-    uint8_t *rec; int64_t rl; double *H; int hn;
-    plane at[P_COUNT];                      /* the planes where the piece starts */
-    int64_t ti;                             /* the next template to make */
-    int64_t frames, L, loop, roll, fi, fo, nev, e, frame, i;
-    double rg, G, hp;
-    double *ds, *da, *blk; size_t mark;
-    int64_t cpi, cn, cdq, clen, ccap; double *cache;   /* the last note, for the next tap */
-    int16_t *out; int64_t cap;
+    int64_t *bands; tpl *tpls; plane (*snap)[P_COUNT]; uint8_t *used, *made; patch *pats;
+    uint8_t *rec; int64_t rl, *hq; double *H; int hn, part; room_job rj;
+    plane at[P_COUNT], evpl[P_COUNT];        /* where the piece starts; the events' place while a template is made */
+    int64_t frames, L, loop, roll, fi, fo, nev, e, frame, kind, have, i, k, nblk, maxlen, maxsyn, W, hn2, tsum, key;
+    double rg, G, hp, hk[5], hz[2];
+    double *ds, *da, *head, *blk, *wet, *cache; int64_t ckey[4]; size_t mark;
+    tsyn ts; sev se; nev ne;
+    int16_t *out; int64_t cap, ready;
 } tine_job;
-enum { ST_ROOM, ST_TPL, ST_HEAD, ST_EV, ST_DRY, ST_WET, ST_OUT, ST_DONE };
+enum { ST_ROOM, ST_H, ST_CV, ST_SETUP, ST_ZERO, ST_RUN, ST_FIX, ST_DONE };
 
 static int piece_head(tine_ctx *c, tine_job *j)
 {
@@ -585,128 +880,184 @@ static int piece_head(tine_ctx *c, tine_job *j)
     BAD(c->bad || !(j->frames > 0 && j->frames <= j->L && j->L <= (int64_t)3600 * TINE_S && j->roll >= 0 && j->roll < j->frames
                     && j->fi >= 0 && j->fo >= 0 && j->fi + j->fo <= j->frames && j->nev >= 0));
     BAD(!(fin(j->rg) && fin(j->G) && j->hp > 0 && j->hp < TINE_S / 2));
-    j->e = 0; j->frame = 0;
+    j->frame = 0;
     return 1;
 }
-
-/* one event of the piece: its cost in samples, or 0 */
-static int64_t piece_event(tine_ctx *c, tine_job *j, int render, uint8_t *used)
+/* event e of the piece, read and checked: its length, or 0 */
+static int64_t piece_event(tine_ctx *c, tine_job *j, int64_t e, uint8_t *used)
 {
-    j->frame += get(c, P_EV); int64_t kind = get(c, P_EV), frame = j->frame, L = j->L;
-    BAD(c->bad || frame < -(int64_t)3600 * TINE_S || frame > L);
+    int64_t d = get(c, P_EV), kind = get(c, P_EV);
+    j->frame += d;
+    BAD(c->bad || (e && d < 0) || j->frame < -(int64_t)3600 * TINE_S || j->frame > j->L);
     if (kind == 0) {
-        int64_t n = sampled(c, j->tpls, (int)j->nt, j->ds, frame, L, render, used);
-        return n > 0 ? 4 * n : 0;
+        int64_t key = 0, n = sampled_parse(c, (int)j->nt, &key);
+        if (n && used) used[key] = 1;
+        return n;
     }
     BAD(kind != 1);
     int64_t pi = get(c, P_SYN), n = get(c, P_SYN), v = get(c, P_SYN), tap = get(c, P_SYN), dq = get(c, P_SYN), length = get(c, P_SYN);
     BAD(c->bad || !(pi >= 0 && pi < j->npt && n >= 0 && n <= 127 && v >= 1 && v <= 127 && tap >= 0 && tap < j->pats[pi].ntaps && length > 0 && length <= 60 * TINE_S && dq >= 0));
-    if (!render) return 1;
-    int64_t cost = length;
-    if (!(j->cache && j->cpi == pi && j->cn == n && j->cdq == dq && j->clen == length)) {
-        size_t m2 = c->used;
-        double *xn = tine_alloc(c, sizeof(double) * (size_t)length), *sc = tine_alloc(c, sizeof(double) * 4 * (size_t)length);
-        if (c->bad) return 0;
-        note(&j->pats[pi], (int)n, (double)dq / (16.0 * TINE_S), (int)length, xn, sc);
-        cost += length * (4 + j->pats[pi].npart);
-        if (!j->cache || length > j->ccap) { c->used = m2; j->cache = 0; }
-        if (!j->cache) {                        /* keep it for the next tap: move it down */
-            c->used = m2; j->cache = tine_alloc(c, sizeof(double) * (size_t)length);
-            if (c->bad) return 0;
-            memmove(j->cache, xn, sizeof(double) * (size_t)length); j->ccap = length;
-        } else { memcpy(j->cache, xn, sizeof(double) * (size_t)length); c->used = m2; }
-        j->cpi = pi; j->cn = n; j->cdq = dq; j->clen = length;
-    }
-    const patch *q = &j->pats[pi];
-    double gv = q->taps[tap] * dpow((double)v / q->vref, q->vexp) * q->part;
-    for (int64_t i = 0; i < length; i++) { int64_t o = frame + i; if (o >= 0 && o < L) j->da[o] = j->da[o] + j->cache[i] * gv; }
-    return cost;
+    if (length > j->maxsyn) j->maxsyn = length;
+    return length;
 }
 
-/* one item of work: its cost, 0 when the stage moved on, or -1 on an error (in c->bad) */
-static int64_t job_item(tine_job *j)
+/* a sample of the piece, done: to its place in out */
+static void emit(tine_job *j, int64_t src, double v)
 {
-    tine_ctx *c = &j->c;
-    switch (j->stage) {
-    case ST_ROOM: {
-        int64_t *hq = tine_alloc(c, sizeof(int64_t) * ROOM_MAX);
+    int64_t t = src + j->roll; if (t >= j->frames) t -= j->frames;
+    double y = v * j->G;
+    if (j->fi > 1 && t < j->fi) y = y * ((double)t / (double)(j->fi - 1));
+    if (j->fo > 1 && t >= j->frames - j->fo) y = y * (1.0 - (double)(t - (j->frames - j->fo)) / (double)(j->fo - 1));
+    double q = y * 32768.0;
+    q = (q + 6755399441055744.0) - 6755399441055744.0;      /* round half even */
+    if (!(q >= -32767.0)) q = -32767.0;                      /* and NaN */
+    if (q > 32767.0) q = 32767.0;
+    j->out[t] = (int16_t)q;
+}
+
+/* 1 when done, 0 when the step is spent, -1 on an error (in c->bad) */
+static int job_run(tine_job *j, meter *m)
+{
+    tine_ctx *c = &j->c; int64_t W1 = j->W - 1;
+    for (;;) switch (j->stage) {
+    case ST_ROOM:
+        if (!j->sub) {
+            j->mark = c->used;
+            j->hq = tine_alloc(c, sizeof(int64_t) * ROOM_MAX);
+            if (c->bad) return -1;
+            if (room_begin(&j->rj, j->rec, (int)j->rl, j->hq, ROOM_MAX)) { c->bad = TINE_EBANK; return -1; }
+            j->sub = 1;
+        }
+        {
+            int r = room_run(&j->rj, m);
+            if (r < 0) { c->bad = TINE_EBANK; return -1; }
+            if (!r) return 0;
+        }
+        j->hn = j->rj.n;
+        if (j->hn > CV_PMAX * CV_B) { c->bad = TINE_EBANK; return -1; }
+        j->H = tine_alloc(c, sizeof(double) * (size_t)j->hn);
         if (c->bad) return -1;
-        int hn = room_build(j->rec, (int)j->rl, hq, ROOM_MAX);
-        if (hn <= 0 || hn > CV_PMAX * CV_B) { c->bad = TINE_EBANK; return -1; }
-        j->H = tine_alloc(c, sizeof(double) * (size_t)hn);
-        if (c->bad) return -1;
-        for (int i = 0; i < hn; i++) j->H[i] = (double)hq[i] * (1.0 / 1073741824.0);
-        j->hn = hn; j->stage = ST_TPL; j->ti = 0;
-        return (int64_t)hn * 16;
-    }
-    case ST_TPL: {
-        while (j->ti < j->nt && !j->used[j->ti]) j->ti++;
-        if (j->ti == j->nt) { j->stage = ST_HEAD; return 0; }
-        int64_t i = j->ti++;
-        tpl *t = &j->tpls[i];
-        memcpy(c->pl, j->snap[i], sizeof c->pl);              /* just after its kind, rate and length */
-        int ok = t->kind == 0 ? modal(c, t, 1) : looped(c, t, j->bands, (int)j->nb, (uint64_t)(2 * i + 1), 1);
-        if (!ok) { if (!c->bad) c->bad = TINE_EBANK; return -1; }
-        return (int64_t)t->n * 64;
-    }
-    case ST_HEAD:
+        j->i = 0; j->stage = ST_H;
+        /* fall through */
+    case ST_H:
+        for (; j->i < j->hn; j->i++) { if (MORE(m, 1)) return 0; j->H[j->i] = (double)j->hq[j->i] * (1.0 / 1073741824.0); }
+        cv_begin(j->hn); j->part = 0; j->stage = ST_CV;
+        /* fall through */
+    case ST_CV:                                   /* the room's response, a part at a time */
+        for (; j->part < cv_parts; j->part++) { if (MORE(m, 150000)) return 0; cv_part(j->H, j->hn, j->part); }
+        c->used = j->mark; j->stage = ST_SETUP;
+        /* fall through */
+    case ST_SETUP: {
         memcpy(c->pl, j->at, sizeof j->at);
         if (!piece_head(c, j)) return -1;
-        j->mark = c->used;
-        j->ds = tine_zeros(c, (size_t)j->L); j->da = tine_zeros(c, (size_t)j->L);
+        float *x = tine_alloc(c, sizeof(float) * (size_t)(j->tsum ? j->tsum : 1));
         if (c->bad) return -1;
-        j->cpi = j->cn = j->cdq = j->clen = -1; j->ccap = 0; j->cache = 0;
-        j->stage = ST_EV;
-        return j->L / 16;
-    case ST_EV:
-        if (j->e == j->nev) { j->stage = ST_DRY; return 0; }
-        j->e++;
-        { int64_t r = piece_event(c, j, 1, 0); return r ? r : -1; }
-    case ST_DRY: {
-        double k[5]; butter2(j->hp, 1, k);
-        biquad(j->ds, (int)j->L, k, 0);
-        for (int64_t i = 0; i < j->L; i++) j->ds[i] = j->ds[i] + j->da[i];
-        if (cv_load(j->H, j->hn)) { c->bad = TINE_EBANK; return -1; }
-        j->blk = tine_zeros(c, 2 * CV_B);         /* in the arena: a core's stack is small */
+        for (int64_t i = 0; i < j->nt; i++) if (j->used[i]) { j->tpls[i].x = x; x += j->tpls[i].n; }
+        j->W = 1; while (j->W < CV_B + j->maxlen) j->W *= 2;
+        W1 = j->W - 1;
+        j->hn2 = j->loop ? (j->frames < j->L - j->frames ? j->frames : j->L - j->frames) : 0;
+        j->ds = tine_alloc(c, sizeof(double) * (size_t)j->W); j->da = tine_alloc(c, sizeof(double) * (size_t)j->W);
+        j->head = tine_alloc(c, sizeof(double) * (size_t)(j->hn2 ? j->hn2 : 1));
+        j->blk = tine_alloc(c, sizeof(double) * CV_B); j->wet = tine_alloc(c, sizeof(double) * CV_B);
+        j->cache = tine_alloc(c, sizeof(double) * (size_t)(j->maxsyn ? j->maxsyn : 1));
         if (c->bad) return -1;
-        j->i = 0; j->stage = ST_WET;
-        return j->L * 2;
+        butter2(j->hp, 1, j->hk); j->hz[0] = j->hz[1] = 0;
+        j->nblk = (j->L + CV_B - 1) / CV_B;
+        j->i = 0; j->stage = ST_ZERO;
     }
-    case ST_WET: {
-        if (j->i >= j->L) {
-            if (j->loop)
-                for (int64_t i = j->frames; i < j->L; i += j->frames)
-                    for (int64_t k = 0; k < j->frames && i + k < j->L; k++) j->da[k] = j->da[k] + j->da[i + k];
-            j->i = 0; j->stage = ST_OUT;
-            return j->L - j->frames;
+        /* fall through */
+    case ST_ZERO:
+        for (; j->i < j->W || j->i < j->roll; j->i++) {
+            if (MORE(m, 2)) return 0;
+            if (j->i < j->W) { j->ds[j->i] = 0.0; j->da[j->i] = 0.0; }
+            if (j->i < j->roll) j->out[j->i] = 0;          /* the end's, until it comes */
         }
-        double *blk = j->blk, *wet = blk + CV_B; int64_t i = j->i;
-        for (int k = 0; k < CV_B; k++) blk[k] = i + k < j->L ? j->ds[i + k] : 0.0;
-        cv_block(blk, wet);
-        for (int k = 0; k < CV_B && i + k < j->L; k++) j->da[i + k] = j->ds[i + k] + wet[k] * j->rg;   /* mono */
-        j->i += CV_B;
-        return (int64_t)CV_B * 24;
-    }
-    case ST_OUT: {
-        int64_t end = j->i + 65536 < j->frames ? j->i + 65536 : j->frames;
-        for (int64_t t = j->i; t < end; t++) {
-            int64_t src = t - j->roll; if (src < 0) src += j->frames;
-            double y = j->da[src] * j->G;
-            if (j->fi > 1 && t < j->fi) y = y * ((double)t / (double)(j->fi - 1));
-            if (j->fo > 1 && t >= j->frames - j->fo) y = y * (1.0 - (double)(t - (j->frames - j->fo)) / (double)(j->fo - 1));
-            double q = y * 32768.0;
-            q = (q + 6755399441055744.0) - 6755399441055744.0;
-            if (!(q >= -32767.0)) q = -32767.0;
-            if (q > 32767.0) q = 32767.0;
-            j->out[t] = (int16_t)q;
+        j->ready = j->roll;
+        j->e = 0; j->k = 0; j->have = 0; j->task = 0; j->sub = 0; j->ckey[0] = -1; j->stage = ST_RUN;
+        /* fall through */
+    case ST_RUN:
+        for (;;) {
+            int r = 1;
+            if (j->task == 1) {                   /* a template */
+                r = tsyn_run(c, m, &j->ts, j->bands, (int)j->nb, (uint64_t)(2 * j->key + 1));
+                if (r == 1) { j->made[j->key] = 1; memcpy(c->pl, j->evpl, sizeof j->evpl); j->task = 2; j->se.phase = 0; }
+            }
+            if (r == 1 && j->task == 2) r = sev_run(c, m, &j->se, j->tpls);
+            else if (r == 1 && j->task == 3) r = nev_run(c, m, &j->ne, j->pats, j->cache, j->ckey);
+            if (r < 0 || c->bad) return -1;
+            if (r == 0) return 0;
+            j->task = 0;
+            if (j->k == j->nblk) break;
+            if (j->sub == 0 && j->e < j->nev) {   /* the next event, if it starts in this block */
+                if (!j->have) {
+                    if (MORE(m, 4)) return 0;
+                    j->frame += get(c, P_EV); j->kind = get(c, P_EV); j->have = 1;
+                }
+                if (j->frame < (j->k + 1) * CV_B) {
+                    j->have = 0; j->e++;
+                    if (j->kind == 0) {
+                        sev *s = &j->se; s->phase = 0; s->frame = j->frame; s->L = j->L; s->W = j->W; s->dst = j->ds;
+                        j->key = get(c, P_KEY); c->pl[P_KEY].i--;
+                        j->task = 2;
+                        if (!j->made[j->key]) {
+                            memcpy(j->evpl, c->pl, sizeof c->pl); memcpy(c->pl, j->snap[j->key], sizeof c->pl);
+                            tsyn *z = &j->ts; z->t = &j->tpls[j->key]; z->kind = z->t->kind; z->phase = 0;
+                            j->task = 1;
+                        }
+                    } else {
+                        nev *q = &j->ne; q->phase = 0; q->frame = j->frame; q->L = j->L; q->W = j->W; q->dst = j->da;
+                        q->pi = get(c, P_SYN); q->n = get(c, P_SYN); q->v = get(c, P_SYN); q->tap = get(c, P_SYN); q->dq = get(c, P_SYN); q->length = get(c, P_SYN);
+                        j->task = 3;
+                    }
+                    continue;
+                }
+            }
+            int64_t t0 = j->k * CV_B;
+            switch (j->sub) {
+            case 0:                               /* the dry block: templates' high-passed, and notes' */
+                if (MORE(m, 6 * CV_B)) return 0;
+                for (int i = 0; i < CV_B; i++) {
+                    int64_t t = t0 + i, s = t & W1;
+                    j->blk[i] = t < j->L ? biquad1(j->hk, j->hz, j->ds[s]) + j->da[s] : 0.0;
+                    j->ds[s] = 0.0; j->da[s] = 0.0;
+                }
+                j->sub = 1;
+                /* fall through */
+            case 1:
+                if (MORE(m, 150000)) return 0;
+                cv_in(j->blk); j->part = 0; j->sub = 2;
+                /* fall through */
+            case 2:
+                for (; j->part < cv_parts; j->part++) { if (MORE(m, 8000)) return 0; cv_mac(j->part); }
+                j->sub = 3;
+                /* fall through */
+            case 3:
+                if (MORE(m, 150000)) return 0;
+                cv_out(j->wet); j->sub = 4;
+                /* fall through */
+            case 4:                               /* dry + wet, to out or to the start it folds onto */
+                if (MORE(m, 12 * CV_B)) return 0;
+                for (int i = 0; i < CV_B && t0 + i < j->L; i++) {
+                    int64_t t = t0 + i; double v = j->blk[i] + j->wet[i] * j->rg;
+                    if (t < j->frames) { if (t < j->hn2) j->head[t] = v; emit(j, t, v); }
+                    else if (j->loop) { int64_t h = (t - j->frames) % j->frames; j->head[h] = j->head[h] + v; }
+                }
+                j->k++; j->sub = 0;
+                {
+                    int64_t done = j->k * CV_B < j->frames ? j->k * CV_B : j->frames;
+                    j->ready = j->roll + done < j->frames ? j->roll + done : j->frames;
+                }
+            }
         }
-        int64_t cost = end - j->i;
-        j->i = end;
-        if (end == j->frames) { c->used = j->mark; j->stage = ST_DONE; }
-        return cost;
+        j->i = 0; j->stage = ST_FIX;
+        /* fall through */
+    case ST_FIX:                                  /* the start, with the tail folded on */
+        for (; j->i < j->hn2; j->i++) { if (MORE(m, 8)) return 0; emit(j, j->i, j->head[j->i]); }
+        j->ready = j->frames; j->stage = ST_DONE;
+        /* fall through */
+    default:
+        return 1;
     }
-    }
-    return 0;
 }
 
 static tine_job *job_of(void *work) { return (tine_job *)(((uintptr_t)work + 15) & ~(uintptr_t)15); }
@@ -734,7 +1085,7 @@ static int64_t start(tine_job *j, const uint8_t *bank, size_t len, int which, in
     j->bands = tine_alloc(c, sizeof(int64_t) * (size_t)nb);
     j->tpls = tine_alloc(c, sizeof(tpl) * (size_t)(nt ? nt : 1));
     j->snap = tine_alloc(c, sizeof(plane) * P_COUNT * (size_t)(nt ? nt : 1));
-    j->used = tine_alloc(c, (size_t)(nt ? nt : 1));
+    j->used = tine_alloc(c, (size_t)(nt ? nt : 1)); j->made = tine_alloc(c, (size_t)(nt ? nt : 1));
     j->pats = tine_alloc(c, sizeof(patch) * (size_t)(npt ? npt : 1));
     if (c->bad) return c->bad;
     int64_t *bands = j->bands;
@@ -743,8 +1094,8 @@ static int64_t start(tine_job *j, const uint8_t *bank, size_t len, int which, in
         int64_t kind = get(c, P_HDR), rate = get(c, P_HDR), n = get(c, P_HDR);
         if (c->bad || !(rate >= 8000 && rate <= 192000 && n > 0 && n <= 60 * rate)) return c->bad ? c->bad : TINE_EBANK;
         tpl *t = &j->tpls[i]; t->n = (int)n; t->rate = (int)rate; t->a = t->b = 0; t->x = 0; t->kind = (int)kind;
-        memcpy(j->snap[i], c->pl, sizeof c->pl); j->used[i] = 0;
-        int ok = kind == 0 ? modal(c, t, 0) : kind == 1 ? looped(c, t, bands, (int)nb, (uint64_t)(2 * i + 1), 0) : 0;
+        memcpy(j->snap[i], c->pl, sizeof c->pl); j->used[i] = 0; j->made[i] = 0;
+        int ok = kind == 0 ? modal_parse(c, t) : kind == 1 ? looped_parse(c, t, (int)nb) : 0;
         if (!ok) return c->bad ? c->bad : TINE_EBANK;
     }
     for (int64_t i = 0; i < npt; i++) if (!read_patch(c, &j->pats[i])) return c->bad ? c->bad : TINE_EBANK;
@@ -762,11 +1113,18 @@ static int64_t start(tine_job *j, const uint8_t *bank, size_t len, int which, in
     for (int64_t i = 0; i < rl; i++) j->rec[i] = (uint8_t)get(c, P_ROOM);
     if (c->bad) return c->bad;
     for (int64_t k = 0; k < npc; k++) {
-        memcpy(j->at, c->pl, sizeof j->at);       /* ST_HEAD reads the header again from here */
+        memcpy(j->at, c->pl, sizeof j->at);       /* ST_SETUP reads the header again from here */
         if (!piece_head(c, j)) return c->bad;
-        for (int64_t e = 0; e < j->nev; e++) if (!piece_event(c, j, 0, k == which ? j->used : 0)) return c->bad;
+        j->maxlen = j->maxsyn = 0;
+        for (int64_t e = 0; e < j->nev; e++) {
+            int64_t n = piece_event(c, j, e, k == which ? j->used : 0);
+            if (!n) return c->bad;
+            if (n > j->maxlen) j->maxlen = n;
+        }
         if (k != which) continue;
         if (cap < j->frames) return TINE_EMEM;
+        j->tsum = 0;
+        for (int64_t i = 0; i < nt; i++) if (j->used[i]) j->tsum += j->tpls[i].n;
         j->stage = ST_ROOM;
         return j->frames;
     }
@@ -787,18 +1145,20 @@ int tine_step(void *work, int64_t budget)
 {
     tine_job *j = job_of(work);
     if (j->c.bad) return j->c.bad;
-    int64_t spent = 0;
-    while (j->stage != ST_DONE) {
-        int64_t r = job_item(j);
-        if (r < 0 || j->c.bad) { if (!j->c.bad) j->c.bad = TINE_EBANK; return j->c.bad; }
-        spent += r;
-        if (spent >= budget && j->stage != ST_DONE) return 0;
-    }
-    return 1;
+    meter m = {0, budget > 0 ? budget : 1};
+    int r = job_run(j, &m);
+    if (r < 0 || j->c.bad) { if (!j->c.bad) j->c.bad = TINE_EBANK; return j->c.bad; }
+    return r;
+}
+
+int64_t tine_ready(const void *work)
+{
+    const tine_job *j = job_of((void *)work);
+    return j->c.bad ? 0 : j->ready;
 }
 
 /* The number of samples of piece `which` written to out, or TINE_EBANK / TINE_EMEM.
- * work: the arena (a few hundred MB for long pieces; FORMAT.md, "Memory"). */
+ * work: the arena (FORMAT.md, "Memory"). */
 int64_t tine_decode(const uint8_t *bank, size_t len, int which, int16_t *out, int64_t cap, void *work, size_t wsize)
 {
     int64_t n = tine_start(bank, len, which, out, cap, work, wsize);
