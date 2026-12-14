@@ -98,11 +98,12 @@ static void cv_in(const double *x)
 }
 static void cv_mac(int q)
 {
-    const float *xr = cv_xr[(cv_p + q) % cv_parts], *xi = cv_xi[(cv_p + q) % cv_parts], *hr = cv_hr[q], *hi = cv_hi[q];
+    const float *restrict xr = cv_xr[(cv_p + q) % cv_parts], *restrict xi = cv_xi[(cv_p + q) % cv_parts], *restrict hr = cv_hr[q], *restrict hi = cv_hi[q];
+    double *restrict yr = cv_yr, *restrict yi = cv_yi;
     for (int k = 0; k < CV_H; k++) {
         double a = xr[k], b = xi[k], c = hr[k], d = hi[k];
-        cv_yr[k] = cv_yr[k] + (a * c - b * d);
-        cv_yi[k] = cv_yi[k] + (a * d + b * c);
+        yr[k] = yr[k] + (a * c - b * d);
+        yi[k] = yi[k] + (a * d + b * c);
     }
 }
 static void cv_out(double *out)

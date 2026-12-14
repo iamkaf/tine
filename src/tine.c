@@ -162,7 +162,10 @@ static void phz_next(phz *z, double *zr, double *zi)
     z->i++;
 }
 
-/* ---- FFT of a power of two, a butterfly at a time (twiddles by octant, as conv.c) ---- */
+/* ---- FFT of a power of two, a butterfly at a time ----
+ * Twiddles by stage: wc[h + j] + i ws[h + j] = exp(-i pi j / h), for the stage
+ * that joins halves of h, so one table of n serves every size up to n, and a
+ * stage reads them in a row (twid_run makes it). */
 typedef struct { double *re, *im; const double *wc, *ws; int n, inv, phase, i, jr, size, b; } rfft;
 static void rfft_set(rfft *f, double *re, double *im, int n, const double *wc, const double *ws, int inv)
 {
@@ -183,27 +186,28 @@ static int rfft_run(meter *m, rfft *f)
         f->phase = 1;
     }
     for (; f->size <= n; f->size *= 2, f->b = 0) {
-        int h = f->size / 2, step = n / f->size, lh = 0;
+        int h = f->size / 2, lh = 0;
         while ((1 << lh) < h) lh++;
-        const double *wc = f->wc, *ws = f->ws; double sg = f->inv ? 1.0 : -1.0;
+        const double *restrict wc = f->wc + h, *restrict ws = f->ws + h; double sg = f->inv ? 1.0 : -1.0;
         while (f->b < n / 2) {                    /* 64 butterflies at a time */
             if (MORE(m, 7 * 64)) return 0;
             int b0 = f->b, nb = n / 2 - b0 < 64 ? n / 2 - b0 : 64;
-            if (h >= 64) {                        /* all in one group: j runs on */
+            if (h >= 64) {                        /* all in one group, in a row */
                 int s = (b0 >> lh) * f->size, j0 = b0 & (h - 1);
-                double *xr = re + s + j0, *xi = im + s + j0, *yr = xr + h, *yi = xi + h;
-                for (int q = 0; q < nb; q++) {
-                    int j = (j0 + q) * step; double wr = wc[j], wi = sg * ws[j];
+                double *restrict xr = re + s + j0, *restrict xi = im + s + j0, *restrict yr = xr + h, *restrict yi = xi + h;
+                const double *restrict c = wc + j0, *restrict d = ws + j0;
+                for (int q = 0; q < 64; q++) {
+                    double wr = c[q], wi = sg * d[q];
                     double br = yr[q], bi = yi[q], tr = wr * br - wi * bi, ti = wr * bi + wi * br, ar = xr[q], ai = xi[q];
                     xr[q] = ar + tr; xi[q] = ai + ti; yr[q] = ar - tr; yi[q] = ai - ti;
                 }
             } else
-                for (int q = 0; q < nb; q++) {
-                    int b = b0 + q, s = (b >> lh) * f->size, j = b & (h - 1);
-                    double wr = wc[j * step], wi = sg * ws[j * step];
-                    double br = re[s + j + h], bi = im[s + j + h], tr = wr * br - wi * bi, ti = wr * bi + wi * br, ar = re[s + j], ai = im[s + j];
-                    re[s + j] = ar + tr; im[s + j] = ai + ti; re[s + j + h] = ar - tr; im[s + j + h] = ai - ti;
-                }
+                for (int s = (b0 >> lh) * f->size, e = s + 2 * nb; s < e; s += f->size)
+                    for (int j = 0; j < h; j++) {
+                        double wr = wc[j], wi = sg * ws[j];
+                        double br = re[s + j + h], bi = im[s + j + h], tr = wr * br - wi * bi, ti = wr * bi + wi * br, ar = re[s + j], ai = im[s + j];
+                        re[s + j] = ar + tr; im[s + j] = ai + ti; re[s + j + h] = ar - tr; im[s + j + h] = ai - ti;
+                    }
             f->b = b0 + nb;
         }
     }
@@ -339,9 +343,30 @@ static int64_t sampled_parse(tine_ctx *c, int nt, int64_t *key)
 }
 
 /* ---- templates, made a step at a time ---- */
-/* Bluestein's tables for one length (twiddles, chirp, the chirp's transform),
+/* the FFTs' twiddles (rfft), for sizes up to n, made once a piece by the
+   first template that needs them */
+typedef struct { double *c, *s; int n, i, ready; } twid;
+static int twid_run(meter *m, twid *w)
+{
+    int n = w->n;
+    for (; w->i < n / 2; w->i++) {                /* the last stage's, by octant, */
+        if (MORE(m, 15)) return 0;
+        int k = w->i, j = k <= n / 4 ? k : n / 2 - k; double cc, ss;
+        const double step = 6.283185307179586476925286766559 / n;
+        if (j <= n / 8) { cc = scos(j * step); ss = ssin(j * step); }
+        else { int q = n / 4 - j; cc = ssin(q * step); ss = scos(q * step); }
+        w->c[n / 2 + k] = k <= n / 4 ? cc : -cc; w->s[n / 2 + k] = ss;
+    }
+    CHUNKS(m, w->i, n, 2) {                        /* and each earlier stage's, every other one of the next's */
+        int64_t k = n - 1 - i;
+        if (k >= 1 && k < n / 2) { w->c[k] = w->c[2 * k]; w->s[k] = w->s[2 * k]; }
+    }
+    w->ready = 1;
+    return 1;
+}
+/* Bluestein's tables for one length (chirp, the chirp's transform),
    made once and kept: templates share their lengths */
-typedef struct { int N, M, ready; double *wc, *ws, *qs, *qc, *br, *bi; } blu;
+typedef struct { int N, M, ready; double *qs, *qc, *br, *bi; } blu;
 static blu *blu_find(blu *bl, int nbl, int N)
 {
     for (int k = 0; k < nbl; k++) if (bl[k].N == N) return &bl[k];
@@ -354,13 +379,13 @@ typedef struct {
     const int64_t *bands; double dbs, *out;
     double *hr, *hi, *nr, *ni, *zr, *zi, *noise; uint8_t *taken;
     int64_t nl, bin, qb, hop, nf; plane pb; pcg64 g;
-    int M; double *wc, *ws, *qs, *qc, *br, *bi, *ar, *ai; rfft f;
-    double *xp, *ge; int jl; blu *bc;
+    int M; double *qs, *qc, *br, *bi, *ar, *ai; rfft f;
+    double *xp, *ge; int jl; blu *bc; twid *tw;
     size_t mark;
 } seg;
-static void seg_set(seg *s, int N, int rate, const int64_t *bands, int nbands, double dbs, int phb, uint64_t seed, int env, double *out, blu *bc)
+static void seg_set(seg *s, int N, int rate, const int64_t *bands, int nbands, double dbs, int phb, uint64_t seed, int env, double *out, blu *bc, twid *tw)
 {
-    s->bc = bc; s->N = N; s->H = N / 2 + 1; s->rate = rate; s->bands = bands; s->nbands = nbands; s->dbs = dbs; s->phb = phb;
+    s->bc = bc; s->tw = tw; s->N = N; s->H = N / 2 + 1; s->rate = rate; s->bands = bands; s->nbands = nbands; s->dbs = dbs; s->phb = phb;
     s->seed = seed; s->env = env; s->out = out; s->phase = 0;
 }
 static int seg_run(tine_ctx *c, meter *m, seg *s)
@@ -422,30 +447,23 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
         }
         /* Bluestein for N: twiddles, chirp and the chirp's transform */
         s->M = 1; while (s->M < 2 * N - 1) s->M *= 2;
+        if (s->M > s->tw->n) { c->bad = TINE_EBANK; return -1; }
         {
             size_t M = (size_t)s->M; blu *bc = s->bc;
-            if (bc) { s->wc = bc->wc; s->ws = bc->ws; s->br = bc->br; s->bi = bc->bi; s->qs = bc->qs; s->qc = bc->qc; }
+            if (bc) { s->br = bc->br; s->bi = bc->bi; s->qs = bc->qs; s->qc = bc->qc; }
             else {
-                s->wc = tine_alloc(c, sizeof(double) * M / 2); s->ws = tine_alloc(c, sizeof(double) * M / 2);
                 s->br = tine_alloc(c, sizeof(double) * M); s->bi = tine_alloc(c, sizeof(double) * M);
                 s->qs = tine_alloc(c, sizeof(double) * (size_t)N); s->qc = tine_alloc(c, sizeof(double) * (size_t)N);
             }
             s->ar = tine_alloc(c, sizeof(double) * M); s->ai = tine_alloc(c, sizeof(double) * M);
         }
         if (c->bad) return -1;
-        s->i = 0; s->phase = s->bc && s->bc->ready ? 10 : 6;
-        if (s->phase == 10) goto spectra;
+        s->phase = 6;
         /* fall through */
     case 6:
-        for (; s->i < s->M / 2; s->i++) {
-            if (MORE(m, 15)) return 0;
-            int n = s->M, k = s->i, j = k <= n / 4 ? k : n / 2 - k; double cc, ss;
-            const double step = 6.283185307179586476925286766559 / n;
-            if (j <= n / 8) { cc = scos(j * step); ss = ssin(j * step); }
-            else { int q = n / 4 - j; cc = ssin(q * step); ss = scos(q * step); }
-            s->wc[k] = k <= n / 4 ? cc : -cc; s->ws[k] = ss;
-        }
-        s->i = 0; s->phase = 7;
+        if (!s->tw->ready && !twid_run(m, s->tw)) return 0;
+        s->i = 0; s->phase = s->bc && s->bc->ready ? 10 : 7;
+        if (s->phase == 10) goto spectra;
         /* fall through */
     case 7:
         CHUNKS(m, s->i, s->M, 2) {
@@ -461,7 +479,7 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
             s->br[k] = s->qc[k]; s->bi[k] = -s->qs[k];
             if (k) { s->br[s->M - k] = s->qc[k]; s->bi[s->M - k] = -s->qs[k]; }
         }
-        rfft_set(&s->f, s->br, s->bi, s->M, s->wc, s->ws, 0); s->phase = 9;
+        rfft_set(&s->f, s->br, s->bi, s->M, s->tw->c, s->tw->s, 0); s->phase = 9;
         /* fall through */
     case 9:
         if (!rfft_run(m, &s->f)) return 0;
@@ -486,7 +504,7 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
             if (k < N) { s->ar[k] = s->zr[k] * s->qc[k] - s->zi[k] * s->qs[k]; s->ai[k] = s->zr[k] * s->qs[k] + s->zi[k] * s->qc[k]; }
             else { s->ar[k] = 0.0; s->ai[k] = 0.0; }
         }
-        rfft_set(&s->f, s->ar, s->ai, s->M, s->wc, s->ws, 0); s->phase = 12;
+        rfft_set(&s->f, s->ar, s->ai, s->M, s->tw->c, s->tw->s, 0); s->phase = 12;
         /* fall through */
     case 12:
         if (!rfft_run(m, &s->f)) return 0;
@@ -498,7 +516,7 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
             double Cr = s->ar[k] * s->br[k] - s->ai[k] * s->bi[k], Ci = s->ar[k] * s->bi[k] + s->ai[k] * s->br[k];
             s->ar[k] = Cr; s->ai[k] = Ci;
         }
-        rfft_set(&s->f, s->ar, s->ai, s->M, s->wc, s->ws, 1); s->phase = 14;
+        rfft_set(&s->f, s->ar, s->ai, s->M, s->tw->c, s->tw->s, 1); s->phase = 14;
         /* fall through */
     case 14:
         if (!rfft_run(m, &s->f)) return 0;
@@ -555,7 +573,7 @@ typedef struct {
     int64_t a, b; double *head, *loop; seg sg;
     size_t mark;
 } tsyn;
-static int tsyn_run(tine_ctx *c, meter *m, tsyn *z, const int64_t *bands, int nbands, uint64_t seed, blu *bl, int nbl)
+static int tsyn_run(tine_ctx *c, meter *m, tsyn *z, const int64_t *bands, int nbands, uint64_t seed, blu *bl, int nbl, twid *tw)
 {
     tpl *t = z->t; int n = t->n;
     if (z->kind == 0) switch (z->phase) {
@@ -579,7 +597,7 @@ static int tsyn_run(tine_ctx *c, meter *m, tsyn *z, const int64_t *bands, int nb
         /* fall through */
     case 3:
     partial:
-        if (z->p == z->npart) { z->i = 0; z->phase = 6; return tsyn_run(c, m, z, bands, nbands, seed, bl, nbl); }
+        if (z->p == z->npart) { z->i = 0; z->phase = 6; return tsyn_run(c, m, z, bands, nbands, seed, bl, nbl, tw); }
         if (MORE(m, 20)) return 0;
         z->k += get(c, P_K); z->J = get(c, P_J);
         z->fk = (double)z->k * z->f0 * dsqrt(1.0 + z->B * (double)z->k * (double)z->k);
@@ -610,13 +628,13 @@ static int tsyn_run(tine_ctx *c, meter *m, tsyn *z, const int64_t *bands, int nb
         }
         z->i = 0; z->phase = 5;
         /* fall through */
-    case 5:
-        {
-            double *ys = z->y + z->s;
-            CHUNKS(m, z->i, z->L, 2) {
-                int b = (int)(i >> 6), q = (int)(i & 63);
-                ys[i] = ys[i] + (z->br[b] * z->Rr[q] - z->bi[b] * z->Ri[q]);
-            }
+    case 5:                                       /* a block of 64 at a time, each sample as one sum */
+        for (int64_t i; (i = z->i) < z->L; z->i = i + 64) {
+            if (MORE(m, 2 * 64)) return 0;
+            double *restrict ys = z->y + z->s + i; const double *restrict Rr = z->Rr, *restrict Ri = z->Ri;
+            double cr = z->br[i >> 6], ci = z->bi[i >> 6];
+            int nn = z->L - i < 64 ? (int)(z->L - i) : 64;
+            for (int q = 0; q < nn; q++) ys[q] = ys[q] + (cr * Rr[q] - ci * Ri[q]);
         }
         z->jc++; z->phase = 4;
         goto component;
@@ -638,14 +656,14 @@ static int tsyn_run(tine_ctx *c, meter *m, tsyn *z, const int64_t *bands, int nb
         z->y = tine_alloc(c, sizeof(double) * (size_t)n);
         z->head = tine_alloc(c, sizeof(double) * (size_t)(z->a + z->cf)); z->loop = tine_alloc(c, sizeof(double) * (size_t)(z->b - z->a));
         if (c->bad) return -1;
-        seg_set(&z->sg, (int)(z->a + z->cf), t->rate, bands, nbands, z->dbs, (int)z->phb, seed, 1, z->head, blu_find(bl, nbl, (int)(z->a + z->cf)));
+        seg_set(&z->sg, (int)(z->a + z->cf), t->rate, bands, nbands, z->dbs, (int)z->phb, seed, 1, z->head, blu_find(bl, nbl, (int)(z->a + z->cf)), tw);
         z->phase = 1;
     }
         /* fall through */
     case 1: {
         int r = seg_run(c, m, &z->sg);
         if (r <= 0) return r;
-        seg_set(&z->sg, (int)(z->b - z->a), t->rate, bands, nbands, z->dbs, (int)z->phb, seed + 1, 0, z->loop, blu_find(bl, nbl, (int)(z->b - z->a)));
+        seg_set(&z->sg, (int)(z->b - z->a), t->rate, bands, nbands, z->dbs, (int)z->phb, seed + 1, 0, z->loop, blu_find(bl, nbl, (int)(z->b - z->a)), tw);
         z->phase = 2;
     }
         /* fall through */
@@ -898,7 +916,7 @@ typedef struct {
     int64_t frames, L, loop, roll, fi, fo, nev, e, frame, kind, have, i, k, nblk, maxlen, maxsyn, W, hn2, tsum, key;
     double rg, G, hp, hk[5], hz[2];
     double *ds, *da, *head, *blk, *wet, *cache; int64_t ckey[4]; size_t mark;
-    tsyn ts; sev se; nev ne; blu bl[8]; int nbl;
+    tsyn ts; sev se; nev ne; blu bl[8]; int nbl; twid tw;
     int16_t *out; int64_t cap, ready; int kept;
 } tine_job;
 enum { ST_ROOM, ST_H, ST_CV, ST_SETUP, ST_ZERO, ST_RUN, ST_FIX, ST_DONE };
@@ -1005,22 +1023,31 @@ static int job_run(tine_job *j, meter *m)
         j->blk = tine_alloc(c, sizeof(double) * CV_B); j->wet = tine_alloc(c, sizeof(double) * CV_B);
         j->cache = tine_alloc(c, sizeof(double) * (size_t)(j->maxsyn ? j->maxsyn : 1));
         if (c->bad) return -1;
+        j->tw.n = 0; j->tw.i = 0; j->tw.ready = 0; /* the twiddles, for the longest transform */
+        for (int64_t i = 0; i < j->nt; i++) if (j->used[i] && j->tpls[i].kind == 1 && !j->made[i])
+            for (int h = 0; h < 2; h++) {
+                int N = h ? j->tpls[i].ln : j->tpls[i].hn, M = 1; while (M < 2 * N - 1) M *= 2;
+                if (M > j->tw.n) j->tw.n = M;
+            }
+        if (j->tw.n) {
+            j->tw.c = tine_alloc(c, sizeof(double) * (size_t)j->tw.n); j->tw.s = tine_alloc(c, sizeof(double) * (size_t)j->tw.n);
+            if (c->bad) return -1;
+        }
         j->nbl = 0;                               /* Bluestein's tables for the lengths most templates share, up to 12 MB */
         for (int64_t kept = 0;;) {
             int best = 0, uses = 0;
-            for (int64_t i = 0; i < j->nt; i++) if (j->used[i] && j->tpls[i].kind == 1)
+            for (int64_t i = 0; i < j->nt; i++) if (j->used[i] && j->tpls[i].kind == 1 && !j->made[i])
                 for (int h = 0; h < 2; h++) {
                     int N = h ? j->tpls[i].ln : j->tpls[i].hn, u = 0;
                     if (blu_find(j->bl, j->nbl, N)) continue;
-                    for (int64_t q = 0; q < j->nt; q++) if (j->used[q] && j->tpls[q].kind == 1) u += (j->tpls[q].hn == N) + (j->tpls[q].ln == N);
+                    for (int64_t q = 0; q < j->nt; q++) if (j->used[q] && j->tpls[q].kind == 1 && !j->made[q]) u += (j->tpls[q].hn == N) + (j->tpls[q].ln == N);
                     if (u > uses) { uses = u; best = N; }
                 }
             if (uses < 2 || j->nbl == 8) break;
             int N = best, M = 1; while (M < 2 * N - 1) M *= 2;
-            int64_t bytes = 8 * (3 * (int64_t)M + 2 * (int64_t)N);
+            int64_t bytes = 8 * (2 * (int64_t)M + 2 * (int64_t)N);
             if (kept + bytes > ((int64_t)12 << 20)) break;
             blu *b = &j->bl[j->nbl++]; b->N = N; b->M = M; b->ready = 0; kept += bytes;
-            b->wc = tine_alloc(c, sizeof(double) * (size_t)M / 2); b->ws = tine_alloc(c, sizeof(double) * (size_t)M / 2);
             b->br = tine_alloc(c, sizeof(double) * (size_t)M); b->bi = tine_alloc(c, sizeof(double) * (size_t)M);
             b->qs = tine_alloc(c, sizeof(double) * (size_t)N); b->qc = tine_alloc(c, sizeof(double) * (size_t)N);
             if (c->bad) return -1;
@@ -1042,7 +1069,7 @@ static int job_run(tine_job *j, meter *m)
         for (;;) {
             int r = 1;
             if (j->task == 1) {                   /* a template */
-                r = tsyn_run(c, m, &j->ts, j->bands, (int)j->nb, (uint64_t)(2 * j->key + 1), j->bl, j->nbl);
+                r = tsyn_run(c, m, &j->ts, j->bands, (int)j->nb, (uint64_t)(2 * j->key + 1), j->bl, j->nbl, &j->tw);
                 if (r == 1) { j->made[j->key] = 1; memcpy(c->pl, j->evpl, sizeof j->evpl); j->task = 2; j->se.phase = 0; }
             }
             if (r == 1 && j->task == 2) r = sev_run(c, m, &j->se, j->tpls);
