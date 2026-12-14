@@ -145,7 +145,8 @@ static double rd_f64(rd *r) { uint64_t b = rd_u(r, 8); double d; memcpy(&d, &b, 
 static float rd_f32(rd *r) { uint32_t b = (uint32_t)rd_u(r, 4); float f; memcpy(&f, &b, 4); return f; }
 
 #define ROOM_MAX (48000 * 8)
-static float rm_noise[ROOM_MAX], rm_ir[ROOM_MAX];
+static float rm_ir[ROOM_MAX];
+static double rm_u[ROOM_MAX];
 static double rm_h[ROOM_MAX];
 
 /* ---- work a step at a time (tine.c's loops use it too) ----
@@ -154,6 +155,9 @@ static double rm_h[ROOM_MAX];
  * nanosecond's work here. */
 typedef struct { int64_t spent, budget; } meter;
 #define MORE(m, cost) ((m)->spent >= (m)->budget ? 1 : ((m)->spent += (cost), 0))
+/* for (; v < n; v++), the budget checked once per 64 turns; the body's index is i */
+#define CHUNKS(m, v, n, cost) for (int64_t i_end_, i; (i = (v)) < (n); (v) = i) \
+    if (MORE(m, (cost) * 64)) return 0; else for (i_end_ = i + 64 < (n) ? i + 64 : (n); i < i_end_; i++)
 
 /* Builds the impulse response into out (n of them), a step at a time. */
 typedef struct {
@@ -194,7 +198,7 @@ static int room_run(room_job *j, meter *m)
         j->i = 0; j->phase = 1;
         /* fall through */
     case 1:
-        for (; j->i < n; j->i++) { if (MORE(m, 1)) return 0; rm_h[j->i] = 0; }
+        CHUNKS(m, j->i, n, 3) rm_h[i] = 0;
         j->ch = 0; j->phase = 2;
         /* fall through */
     case 2:
@@ -217,7 +221,7 @@ static int room_run(room_job *j, meter *m)
         j->i = 0; j->phase = 4;
         /* fall through */
     case 4:
-        for (; j->i < n; j->i++) { if (MORE(m, 1)) return 0; rm_ir[j->i] = 0; }
+        CHUNKS(m, j->i, n, 3) rm_ir[i] = 0;
         j->r.p = j->bands;
         j->nb = (int)rd_u(&j->r, 1); j->b = 0;
         j->phase = 5;
@@ -231,11 +235,10 @@ static int room_run(room_job *j, meter *m)
         for (int s = 0; s < j->bs; s++) { j->sos[s][0] = rd_f32(&j->r); j->sos[s][1] = rd_f32(&j->r); j->sos[s][2] = rd_f32(&j->r); j->sos[s][3] = 1; j->sos[s][4] = rd_f32(&j->r); j->sos[s][5] = rd_f32(&j->r); }
         if (j->r.bad || !(j->lo >= 0 && j->lo < j->hi && j->hi <= 24000 && j->rt > 0 && j->rt <= 100 && j->a >= -1e3 && j->a <= 1e3)) return -1;
         for (int s = 0; s < 8; s++) j->z[s][0] = j->z[s][1] = 0;
-        j->i = 0; j->phase = 6;
+        j->dot = 0; j->i = 0; j->phase = 6;
         /* fall through */
-    case 6:                                       /* Gaussian noise through the band's filter */
-        for (; j->i < n; j->i++) {
-            if (MORE(m, 30 + 12 * j->bs)) return 0;
+    case 6:                                       /* Gaussian noise through the band's filter, decaying; and its energy */
+        CHUNKS(m, j->i, n, 30 + 5 * j->bs) {
             float c = (float)normal(&j->g);
             for (int s = 0; s < j->bs; s++) {
                 float y = j->sos[s][0] * c + j->z[s][0];
@@ -243,48 +246,32 @@ static int room_run(room_job *j, meter *m)
                 j->z[s][1] = j->sos[s][2] * c - j->sos[s][5] * y;
                 c = y;
             }
-            rm_noise[j->i] = c;
-        }
-        j->dot = 0; j->i = 0; j->phase = 7;
-        /* fall through */
-    case 7:
-        for (; j->i < n; j->i++) {
-            if (MORE(m, 40)) return 0;
-            int i = j->i;
             double t = (double)i / 48000.0 - j->predelay, ramp = t / j->fade;
             ramp = ramp < 0 ? 0 : ramp > 1 ? 1 : ramp;
-            double u = (double)rm_noise[i] * dexp(-6.91 * t / j->rt) * ramp;
-            j->dot += u * u;
+            double u = (double)c * dexp(-6.91 * t / j->rt) * ramp;
+            rm_u[i] = u; j->dot += u * u;
         }
         if (!(j->dot > 0 && j->dot <= 1.7976931348623157e308)) return -1;
         j->sc = dsqrt((j->hi - j->lo) / (48000 / 2) / j->dot);
         j->i = 0; j->phase = 70;
         /* fall through */
     case 70:
-        for (; j->i < n; j->i++) {
-            if (MORE(m, 40)) return 0;
-            int i = j->i;
-            double t = (double)i / 48000.0 - j->predelay, ramp = t / j->fade;
-            ramp = ramp < 0 ? 0 : ramp > 1 ? 1 : ramp;
-            double u = (double)rm_noise[i] * dexp(-6.91 * t / j->rt) * ramp;
-            rm_ir[i] = (float)((double)rm_ir[i] + u * j->a * j->sc);
-        }
+        CHUNKS(m, j->i, n, 4) rm_ir[i] = (float)((double)rm_ir[i] + rm_u[i] * j->a * j->sc);
         j->b++; j->phase = 5;
         goto band;
     case 8:
     sum:
-        for (; j->i < n; j->i++) { if (MORE(m, 2)) return 0; rm_h[j->i] += 0.5 * (double)rm_ir[j->i]; }
+        CHUNKS(m, j->i, n, 5) rm_h[i] += 0.5 * (double)rm_ir[i];
         j->ch++; j->phase = 2;
         goto channel;
     case 9:
     out:
-        for (; j->i < n; j->i++) {
-            if (MORE(m, 4)) return 0;
-            double v = rm_h[j->i] * (j->gain * 1073741824.0) + 0.5;
+        CHUNKS(m, j->i, n, 20) {
+            double v = rm_h[i] * (j->gain * 1073741824.0) + 0.5;
             if (!(v > -4.6e18)) v = v != v ? 0.0 : -4.6e18;     /* clamp, NaN to 0 */
             if (v > 4.6e18) v = 4.6e18;
             int64_t q = (int64_t)v; if ((double)q > v) q--;      /* floor */
-            j->out[j->i] = q;
+            j->out[i] = q;
         }
         j->phase = 10;
         /* fall through */
