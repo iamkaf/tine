@@ -1234,7 +1234,7 @@ int tine_step(void *work, int64_t budget)
 
 void tine_keep(void *mem, size_t size)
 {
-    tk.mem = (uint8_t *)mem; tk.size = mem ? size : 0; tk.hash = 0; tk.len = 0; tk.nt = -1;
+    tk.mem = (uint8_t *)mem; tk.size = mem ? size : 0; tk.hash = 0; tk.len = 0; tk.nt = -1; tk.rl = 0;
 }
 
 int64_t tine_ready(const void *work)

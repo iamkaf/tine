@@ -37,7 +37,9 @@ int64_t tine_ready(const void *work);
  * render starts and runs sooner. It must hold every template of the bank as
  * float (19 MB for a bank of three pieces of a minute or so; FORMAT.md,
  * "Memory"), or it is not used. The room is kept too, in the decoder's own
- * memory, whenever the next piece has the same one. Keep mem while you render. */
+ * memory, whenever the next piece has the same one. Keep mem while you render.
+ * A call forgets what was kept, the room too, so the next render does all its
+ * work, as a first one does. */
 void tine_keep(void *mem, size_t size);
 
 #endif
