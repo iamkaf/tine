@@ -110,8 +110,8 @@ def fft(re, im, inverse=False):
         size *= 2
     return re, im
 
-def idft_real(zr, zi):
-    """Real part of sum_k z_k e^{+2 pi i k t / N}, t < N, any N (Bluestein)."""
+def idft(zr, zi):
+    """sum_k z_k e^{+2 pi i k t / N}, t < N, any N (Bluestein): its real and imaginary parts."""
     n = len(zr); M = 1
     while M < 2 * n - 1: M *= 2
     m = np.arange(n, dtype=np.int64)
@@ -126,7 +126,7 @@ def idft_real(zr, zi):
     cr, ci = fft(Cr, Ci, inverse=True)
     sc = 1.0 / M
     cr = cr[:n] * sc; ci = ci[:n] * sc
-    return wc * cr - ws * ci
+    return wc * cr - ws * ci, wc * ci + ws * cr
 
 # ---- IIR: one biquad, transposed direct form II, in double ----
 def biquad(x, b0, b1, b2, a1, a2):
@@ -187,7 +187,7 @@ def modal(r, rate, n):
     t = np.arange(n, dtype=np.float64)
     w = np.clip((t - s) / c, 0.0, 1.0)
     xp = np.zeros(n); xp[:s + c] = xa
-    return xp * (1.0 - w) + y * w
+    return (xp * (1.0 - w) + y * w).astype(np.float32)
 
 def segment(r, N, rate, bands, dbs, phb, seed, env):
     """Lines and noise over N samples, periodic in N."""
@@ -212,8 +212,8 @@ def segment(r, N, rate, bands, dbs, phb, seed, env):
         if b > a: amp[a:b] = dmath.exp(qb[i] * LN10_20)
     amp = np.where(free, amp, 0.0)
     nr = amp * uc; ni = amp * us
-    lines = idft_real(*hermitian(zr, zi, N))
-    noise = idft_real(*hermitian(nr, ni, N))
+    hr, hi = hermitian(zr, zi, N); gr, gi = hermitian(nr, ni, N)
+    lines, noise = idft(hr - gi, hi + gr)                 # both real: lines + i noise in one transform
     if env:
         hop = r.get("hdr"); nf = r.get("hdr")
         if not (0 < hop and 0 < nf <= N // hop + 2): raise BadBank("envelope")
@@ -240,7 +240,7 @@ def looped(r, rate, n, bands, seed):
     j = np.arange(c, dtype=np.float64)
     w = np.ones(a + c); w[a:] = 0.5 + 0.5 * sincos(PI * j / c)[1]
     y[:a + c] = head + y[:a + c] * (1.0 - w)
-    return y
+    return y.astype(np.float32)
 
 # ---- the additive patches ----
 def patch(r):
@@ -274,6 +274,30 @@ def phasor(Ar, Ai, pr, pi_, n):
     zr = (Br[:, None] * Rr[None, :] - Bi[:, None] * Ri[None, :]).ravel()[:n]
     zi = (Br[:, None] * Ri[None, :] + Bi[:, None] * Rr[None, :]).ravel()[:n]
     return zr, zi
+
+def rphasor(A, p, n):
+    """z_i = A p^i, i < n, real, in blocks of 64 as phasor."""
+    R = np.empty(64); R[0] = 1.0
+    for j in range(1, 64): R[j] = R[j - 1] * p
+    P = R[63] * p; nb = (n + 63) // 64
+    B = np.empty(nb); B[0] = A
+    for b in range(1, nb): B[b] = B[b - 1] * P
+    return (B[:, None] * R[None, :]).ravel()[:n]
+
+def expcurve(xp, fp, n, scale):
+    """exp(scale * the line through (xp, fp)) at 0 .. n-1, held flat outside; xp
+    increasing integers. Each piece between two points is one real phasor from
+    its first sample."""
+    out = np.empty(n); xp = [int(x) for x in xp]; fp = [float(f) for f in fp]
+    e = min(max(xp[0], 0), n); out[:e] = dmath.exp(scale * fp[0])
+    for k in range(len(xp) - 1):
+        a, b = max(xp[k], 0), min(xp[k + 1], n)
+        if b <= a: continue
+        slope = (fp[k + 1] - fp[k]) / float(xp[k + 1] - xp[k])
+        A = dmath.exp(scale * (fp[k] + float(a - xp[k]) * slope))
+        out[a:b] = rphasor(A, dmath.exp(scale * slope), b - a)
+    a = min(max(xp[-1], 0), n); out[a:] = dmath.exp(scale * fp[-1])
+    return out
 
 def release_start(dur, length):
     """The first sample with i / 48000 - dur > 0 (length if none)."""
@@ -318,7 +342,7 @@ def note(p, n, v, tap, dur, length):
 def play(tpl, pos):
     """Catmull-Rom between template samples; silence outside."""
     n = len(tpl); pos = np.where(pos >= -8.0, pos, -8.0); pos = np.where(pos > n + 8.0, n + 8.0, pos)
-    i = np.floor(pos); f = pos - i; i = i.astype(np.int64); t = np.concatenate([np.zeros(2), tpl, np.zeros(3)])
+    i = np.floor(pos); f = pos - i; i = i.astype(np.int64); t = np.concatenate([np.zeros(2), tpl.astype(np.float64), np.zeros(3)])
     p0, p1, p2, p3 = (t[np.clip(i + k + 2, 0, n + 4)] for k in (-1, 0, 1, 2))
     out = p1 + 0.5 * f * (p2 - p0 + f * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + f * (3.0 * (p1 - p2) + p3 - p0)))
     return np.where((i < -1) | (i > n), 0.0, out)
@@ -338,8 +362,7 @@ def sampled(r, tpls, info):
         if pk < 2: raise BadBank("cents")
         qt = cum(r.get("pc.dt", pk)) * 96; qc = cum(r.get("pc.c", pk)).astype(np.float64) * 0.25
         if np.any(np.diff(qt) <= 0): raise BadBank("cents time")
-        cr = interp(t[:length - 1], qt, qc)
-        step = r0 * dmath.exp_v(cr * LN2_1200)
+        step = r0 * expcurve(qt, qc, length - 1, LN2_1200)
         pos = np.empty(length); pos[0] = p0; pos[1:] = p0 + np.cumsum(step)
     if b > a:
         L = float(b - a); fa = float(a); fb = float(b)
@@ -357,7 +380,7 @@ def sampled(r, tpls, info):
     if not 2 <= gn <= 1000000: raise BadBank("gain")
     gt = cum(r.get("g.dt", gn)) * 240; gd = cum(r.get("g.db", gn)).astype(np.float64) * 0.1
     if np.any(np.diff(gt) <= 0): raise BadBank("gain time")
-    return x * dmath.exp_v(interp(t, gt, gd) * LN10_20)
+    return x * expcurve(gt, gd, length, LN10_20)
 
 # ---- pieces ----
 def piece(r, tpls, info, patches, H):
@@ -400,7 +423,7 @@ def piece(r, tpls, info, patches, H):
 def decode(data, which=None):
     """All pieces (or the one numbered `which`) as int16 arrays."""
     r = Reader(data)
-    if r.get("hdr") != 0: raise BadBank("version")
+    if r.get("hdr") != 1: raise BadBank("version")
     nt, npc, npt, nbands = (r.get("hdr") for _ in range(4))
     if not (0 <= nt <= 4096 and 0 <= npc <= 4096 and 0 <= npt <= 64 and 2 <= nbands <= 1024): raise BadBank("header")
     bands = [int(b) for b in r.get("hdr", nbands)]

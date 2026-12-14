@@ -26,12 +26,21 @@ are evaluated left to right as written; no fused multiply-add (`-ffp-contract=of
 
 **Phasors.** `z_i = A·pⁱ` for `i < n` is computed in blocks of 64:
 `R_0 = 1`, `R_j = R_{j-1}·p`; `P = R_63·p`; `B_0 = A`, `B_b = B_{b-1}·P`;
-`z_{64b+j} = B_b·R_j`. A complex product `(a+bi)(c+di)` is `(ac - bd) + (ad + bc)i`.
+`z_{64b+j} = B_b·R_j`. A complex product `(a+bi)(c+di)` is `(ac - bd) + (ad + bc)i`;
+a real phasor (`A`, `p` real) uses real products alone.
+
+**Curves.** A gain or a pitch given by points `(x_k, v_k)` (integer `x`,
+ascending) and a scale `s` is `exp(s·v_0)` before `x_0`, `exp(s·v_last)` from the
+last point on, and between `x_k` and `x_{k+1}` the real phasor with
+`p = exp(s·slope)`, `slope = (v_{k+1} - v_k)/(x_{k+1} - x_k)`, starting at
+`A = exp(s·(v_k + (t_0 - x_k)·slope))`, `t_0` its first sample (`max(x_k, 0)`).
 
 **FFT.** Radix-2 decimation in time, twiddles `cos, sin(2πk/M)` by octant from
 the Taylor series. An inverse DFT of any length `N`,
-`out_t = Re Σ_k z_k e^{+2πikt/N}`, is Bluestein's: chirp `w_m = e^{iπ(m² mod 2N)/N}`,
-convolution by FFTs of size `M`, the least power of two ≥ `2N-1`.
+`out_t = Σ_k z_k e^{+2πikt/N}`, is Bluestein's: chirp `w_m = e^{iπ(m² mod 2N)/N}`,
+convolution by FFTs of size `M`, the least power of two ≥ `2N-1`; the result is
+`(w_t^r·c_t^r - w_t^i·c_t^i) + (w_t^r·c_t^i + w_t^i·c_t^r)i`, `c` the convolution's
+first `N` values over `M`.
 
 ## Container
 
@@ -53,7 +62,7 @@ differences and the value is the running sum.
 ## Header
 
 ```
-hdr: version (0), templates, pieces, patches, edges
+hdr: version (1), templates, pieces, patches, edges
 hdr: edge Hz × edges          noise bands, ascending, shared by all templates
 ```
 
@@ -79,7 +88,7 @@ Partial `k` sits at `f_k = k·f0·sqrt(1 + B·k·k)`. A component has decay
 amplitude `A = exp(mdb·dbstep·ln10/20)·e^{i·2π·mph/2^phbits}·e^{i·(w·s mod 2π)}`,
 and adds `Re(A·pⁱ)`, `p = exp(-d)·e^{iw}`, to sample `s + i`, components in
 order. Then `x_t = a_t·(1 - u_t) + y_t·u_t` with `u_t = clamp((t - s)/c, 0, 1)`,
-`a` the attack (0 past `s + c`).
+`a` the attack (0 past `s + c`). A template's samples are kept as float32.
 
 ### Looped (kind 1): lines and noise, a head and a loop
 
@@ -105,14 +114,16 @@ Its spectrum `Z_k` (k ≤ N/2) holds each line,
 noise: band `j` covers bins `⌈edge_j·N/rate⌉` up to `⌈edge_{j+1}·N/rate⌉`, at
 amplitude `exp(level_j·ln10/20)`, phase `2π·u_k`, `u_k` the k-th draw of PCG64
 (state = seed, increment `0xda3e39cb94b95bdb`, `(next >> 11)·2⁻⁵³`) with seed
-`2·template + 1` for the head and one more for the loop. Lines and noise are
-inverted separately (Hermitian, `Z_{N-k} = conj Z_k`, imaginary parts of bin 0 and
-N/2 dropped) and added; the head's noise is first scaled by
+`2·template + 1` for the head and one more for the loop. Both spectra are made
+Hermitian (`Z_{N-k} = conj Z_k`, imaginary parts of bin 0 and N/2 dropped), and
+one inverse DFT of `lines + i·noise` (`(L^r - N^i) + (L^i + N^r)i`) gives the
+lines as its real part and the noise as its imaginary part. They are added; the
+head's noise is first scaled by
 `exp(dB·ln10/20)` interpolated between frame centres `j·hop + hop/2`.
 
 The template is the loop repeated (`loop[(t - a) mod (b - a)]`) under the head:
 `x_t = head_t + loop_t·(1 - w_t)` for `t < a + c`, `w = 1` before `a` and
-`½ + ½cos(π(t - a)/c)` after.
+`½ + ½cos(π(t - a)/c)` after, and kept as float32.
 
 ## Patches
 
@@ -166,13 +177,13 @@ g.n: points   g.dt: time/240 Δ × points   g.db: dB·10 Δ × points
 ```
 
 Position `p_t = pos0 + t·rate`, or with points `p_0 = pos0`,
-`p_t = pos0 + Σ_{i<t} rate·exp(cents_i·ln2/1200)`, cents interpolated linearly
-between points (held flat outside). A looped template wraps
+`p_t = pos0 + Σ_{i<t} rate·c_i`, `c` the curve of the cents points with scale
+`ln2/1200`, summed in order. A looped template wraps
 `p ≥ b` to `a + ((p - b) mod (b - a))`. The sample is a Catmull–Rom cubic through
 the four nearest template samples (0 outside the template; positions clamped to
 [-8, n + 8]). A tone filter mixes `lo + (x - lo)·mix`, `lo` a 2-pole Butterworth
-low pass at the cutoff, run forwards then backwards. The gain is
-`exp(dB·ln10/20)`, dB interpolated linearly between points.
+low pass at the cutoff, run forwards then backwards. The gain is the curve of
+the dB points with scale `ln10/20`.
 
 **kind 1, a patch's note:**
 
