@@ -428,6 +428,7 @@ def decode(data, which=None):
     if r.get("hdr") != 1: raise BadBank("version")
     nt, npc, npt, nbands = (r.get("hdr") for _ in range(4))
     if not (0 <= nt <= 4096 and 0 <= npc <= 4096 and 0 <= npt <= 64 and 2 <= nbands <= 1024): raise BadBank("header")
+    lengths = [r.get("hdr") for _ in range(npc)]
     bands = [int(b) for b in r.get("hdr", nbands)]
     if any(not 0 <= b <= 1000000 for b in bands) or any(y < x for x, y in zip(bands, bands[1:])): raise BadBank("bands")
     tpls, info = [], []
@@ -450,5 +451,6 @@ def decode(data, which=None):
     out = []
     for j in range(npc):
         y = piece(r, tpls, info, patches, H)
+        if len(y) != lengths[j]: raise BadBank("piece length")
         if which is None or which == j: out.append(y)
     return out

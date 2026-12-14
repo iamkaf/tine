@@ -29,7 +29,7 @@ def room_record():
 def bank(seed=1):
     g = np.random.default_rng(seed); pl = Planes()
     bands = [0, 200, 800, 2000, 5000, 12000, 24000]
-    pl.put("hdr", 1, 2, 2, 2, len(bands)); pl.put("hdr", *bands)   # version 1
+    pl.put("hdr", 1, 2, 2, 2, len(bands)); pl.put("hdr", 48000, 24000); pl.put("hdr", *bands)   # version 1, the pieces' lengths
     # modal: rate 48000, 9600 samples, attack 240 + crossfade 144
     pl.put("hdr", 0, 48000, 9600); pl.f64(220.0, 1e-4, 1 / 256, 0.5); pl.put("hdr", 6, 240, 144, 5)
     pl.put("att", *g.integers(-40, 40, 384))

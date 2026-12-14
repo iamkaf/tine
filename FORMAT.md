@@ -63,8 +63,12 @@ differences and the value is the running sum.
 
 ```
 hdr: version (1), templates, pieces, patches, edges
+hdr: frames × pieces          each piece's length, as its own header gives it
 hdr: edge Hz × edges          noise bands, ascending, shared by all templates
 ```
+
+The lengths let a player size its buffers, or a tool list the pieces, without
+reading further.
 
 ## Templates
 

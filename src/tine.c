@@ -1125,6 +1125,9 @@ static int64_t start(tine_job *j, const uint8_t *bank, size_t len, int which, in
     int64_t nt = get(c, P_HDR), npc = get(c, P_HDR), npt = get(c, P_HDR), nb = get(c, P_HDR);
     if (c->bad || !(nt >= 0 && nt <= 4096 && npc >= 0 && npc <= 4096 && npt >= 0 && npt <= 64 && nb >= 2 && nb <= 1024)) return TINE_EBANK;
     j->nt = nt; j->npt = npt; j->nb = nb;
+    int64_t *lens = tine_alloc(c, sizeof(int64_t) * (size_t)(npc ? npc : 1));
+    if (c->bad) return c->bad;
+    for (int64_t k = 0; k < npc; k++) lens[k] = get(c, P_HDR);
     j->bands = tine_alloc(c, sizeof(int64_t) * (size_t)nb);
     j->tpls = tine_alloc(c, sizeof(tpl) * (size_t)(nt ? nt : 1));
     j->snap = tine_alloc(c, sizeof(plane) * P_COUNT * (size_t)(nt ? nt : 1));
@@ -1158,6 +1161,7 @@ static int64_t start(tine_job *j, const uint8_t *bank, size_t len, int which, in
     for (int64_t k = 0; k < npc; k++) {
         memcpy(j->at, c->pl, sizeof j->at);       /* ST_SETUP reads the header again from here */
         if (!piece_head(c, j)) return c->bad;
+        if (j->frames != lens[k]) return TINE_EBANK;
         j->maxlen = j->maxsyn = 0;
         for (int64_t e = 0; e < j->nev; e++) {
             int64_t n = piece_event(c, j, e, k == which ? j->used : 0);

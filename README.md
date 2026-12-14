@@ -31,10 +31,10 @@ piece plays; the three pieces in one bank share theirs.
 
 | Piece | Length | Opus 20 kbps | Tine, alone | Tine, one bank |
 |---|---:|---:|---:|---:|
-| In-game loop | 76.8 s | 196,891 | 27,213 | |
-| Title loop | 28.8 s | 74,395 | 24,215 | |
-| Game over | 5.6 s | 15,194 | 6,150 | |
-| All three | 111.2 s | 286,480 | 57,578 | 41,633 |
+| In-game loop | 76.8 s | 196,891 | 27,164 | |
+| Title loop | 28.8 s | 74,395 | 24,228 | |
+| Game over | 5.6 s | 15,194 | 6,146 | |
+| All three | 111.2 s | 286,480 | 57,538 | 41,676 |
 
 In a listening test on the title, against Opus at about the same size (42 KB),
 the listener preferred Tine.
