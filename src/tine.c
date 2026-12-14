@@ -83,16 +83,21 @@ static double dfloor(double x)
     double t = (double)(int64_t)x;
     return t > x ? t - 1.0 : t;
 }
-static void dsincos(double th, double *s, double *co)
+/* without a branch or an integer, so a loop of them runs as vectors: floor
+   by rounding to an integer (x + R - R, |x| < 2^51) and stepping down if above */
+static inline void dsincos_(double th, double *s, double *co)
 {
-    if (!(th > -1e15 && th < 1e15)) th = 0.0;
-    double k = dfloor(th * TINE_2OPI + 0.5);
+    const double R = 6755399441055744.0;
+    th = th > -1e15 && th < 1e15 ? th : 0.0;
+    double y = th * TINE_2OPI + 0.5, k = (y + R) - R; k = k > y ? k - 1.0 : k;
     double r = (th - k * TINE_PIO2_HI) - k * TINE_PIO2_LO;
-    int q = (int)((int64_t)k & 3);
+    double k4 = k * 0.25, f4 = (k4 + R) - R; f4 = f4 > k4 ? f4 - 1.0 : f4;
+    double q = k - 4.0 * f4;                      /* k mod 4 */
     double s0 = ssin(r), c0 = scos(r);
-    *s = q == 0 ? s0 : q == 1 ? c0 : q == 2 ? -s0 : -c0;
-    *co = q == 0 ? c0 : q == 1 ? -s0 : q == 2 ? -c0 : s0;
+    *s = q == 0.0 ? s0 : q == 1.0 ? c0 : q == 2.0 ? -s0 : -c0;
+    *co = q == 0.0 ? c0 : q == 1.0 ? -s0 : q == 2.0 ? -c0 : s0;
 }
+static void dsincos(double th, double *s, double *co) { dsincos_(th, s, co); }
 static double dsin(double x) { double s, c; dsincos(x, &s, &c); return s; }
 static double dcos(double x) { double s, c; dsincos(x, &s, &c); return c; }
 static double dpow(double a, double b) { return dexp(b * dlog(a)); }
@@ -814,12 +819,14 @@ static int nev_run(tine_ctx *c, meter *m, nev *e, const patch *pats, double *x, 
         }
         e->i = 0; e->phase = 1;
         /* fall through */
-    case 1:                                       /* the phase modulation */
+    case 1:                                       /* the phase modulation, a block of the phasor at a time */
         if (e->pm_on)
-            for (; e->i < length; e->i++) {
-                if (MORE(m, 22)) return 0;
-                double zr, zi; phz_next(&e->za, &zr, &zi);
-                dsincos(zi * p->pm_depth, &e->sa[e->i], &e->ca[e->i]);
+            for (int64_t i0; (i0 = e->i) < length; e->i = i0 + 64) {
+                if (MORE(m, 22 * 64)) return 0;
+                phz *z = &e->za; if (i0) phz_adv(z);
+                int nn = length - i0 < 64 ? (int)(length - i0) : 64; double Br = z->Br, Bi = z->Bi, dp = p->pm_depth;
+                double *restrict sa = e->sa + i0, *restrict ca = e->ca + i0;
+                for (int j = 0; j < nn; j++) dsincos_((Br * z->Ri[j] + Bi * z->Rr[j]) * dp, &sa[j], &ca[j]);
             }
         e->i = 0; e->phase = 2;
         /* fall through */

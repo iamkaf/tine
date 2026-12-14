@@ -7,7 +7,7 @@
 #define CV_B (CV_N / 2)
 #define CV_H (CV_N / 2 + 1)
 
-static double cv_wc[CV_N / 2], cv_ws[CV_N / 2];
+static double cv_wc[CV_N], cv_ws[CV_N];          /* by stage: [h + j] for the stage that joins halves of h */
 static int cv_rev[CV_N];
 
 static double ssin(double x)
@@ -32,8 +32,9 @@ static void cv_init(void)
         double cc, ss;
         if (j <= CV_N / 8) { cc = scos(j * step); ss = ssin(j * step); }
         else { int m = CV_N / 4 - j; cc = ssin(m * step); ss = scos(m * step); }
-        cv_wc[k] = k <= CV_N / 4 ? cc : -cc; cv_ws[k] = ss;
+        cv_wc[CV_N / 2 + k] = k <= CV_N / 4 ? cc : -cc; cv_ws[CV_N / 2 + k] = ss;
     }
+    for (int k = CV_N / 2 - 1; k >= 1; k--) { cv_wc[k] = cv_wc[2 * k]; cv_ws[k] = cv_ws[2 * k]; }
     int bits = 0; while ((1 << bits) < CV_N) bits++;
     for (int i = 0; i < CV_N; i++) {
         int r = 0; for (int b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b);
@@ -46,17 +47,19 @@ static void cv_fft(double *re, double *im, int inverse)
         int r = cv_rev[i];
         if (r > i) { double t = re[i]; re[i] = re[r]; re[r] = t; t = im[i]; im[i] = im[r]; im[r] = t; }
     }
-    for (int size = 2; size <= CV_N; size *= 2) {
-        int h = size / 2, step = CV_N / size;
-        for (int s = 0; s < CV_N; s += size)
+    for (int h = 1; h < CV_N; h *= 2) {
+        const double *restrict wc = cv_wc + h, *restrict ws = cv_ws + h;
+        for (int s = 0; s < CV_N; s += 2 * h) {
+            double *restrict xr = re + s, *restrict xi = im + s, *restrict yr = re + s + h, *restrict yi = im + s + h;
             for (int j = 0; j < h; j++) {
-                double wr = cv_wc[j * step], wi = inverse ? cv_ws[j * step] : -cv_ws[j * step];
-                double br = re[s + j + h], bi = im[s + j + h];
+                double wr = wc[j], wi = inverse ? ws[j] : -ws[j];
+                double br = yr[j], bi = yi[j];
                 double tr = wr * br - wi * bi, ti = wr * bi + wi * br;
-                double ar = re[s + j], ai = im[s + j];
-                re[s + j] = ar + tr; im[s + j] = ai + ti;
-                re[s + j + h] = ar - tr; im[s + j + h] = ai - ti;
+                double ar = xr[j], ai = xi[j];
+                xr[j] = ar + tr; xi[j] = ai + ti;
+                yr[j] = ar - tr; yi[j] = ai - ti;
             }
+        }
     }
 }
 
