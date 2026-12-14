@@ -181,7 +181,7 @@ static int rfft_run(meter *m, rfft *f)
 {
     double *re = f->re, *im = f->im; int n = f->n;
     if (f->phase == 0) {                          /* bit reversal */
-        CHUNKS(m, f->i, n, 2) {
+        CHUNKS(m, f->i, n, 1) {
             int j = f->jr;
             if (j > i) { double t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
             int k = n >> 1;
@@ -195,7 +195,7 @@ static int rfft_run(meter *m, rfft *f)
         while ((1 << lh) < h) lh++;
         const double *restrict wc = f->wc + h, *restrict ws = f->ws + h; double sg = f->inv ? 1.0 : -1.0;
         while (f->b < n / 2) {                    /* 64 butterflies at a time */
-            if (MORE(m, 7 * 64)) return 0;
+            if (MORE(m, 300)) return 0;
             int b0 = f->b, nb = n / 2 - b0 < 64 ? n / 2 - b0 : 64;
             if (h >= 64) {                        /* all in one group, in a row */
                 int s = (b0 >> lh) * f->size, j0 = b0 & (h - 1);
@@ -355,7 +355,7 @@ static int twid_run(meter *m, twid *w)
 {
     int n = w->n;
     for (; w->i < n / 2; w->i++) {                /* the last stage's, by octant, */
-        if (MORE(m, 15)) return 0;
+        if (MORE(m, 30)) return 0;
         int k = w->i, j = k <= n / 4 ? k : n / 2 - k; double cc, ss;
         const double step = 6.283185307179586476925286766559 / n;
         if (j <= n / 8) { cc = scos(j * step); ss = ssin(j * step); }
@@ -445,7 +445,7 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
         s->i = 0; s->phase = 5;
         /* fall through */
     case 5:                                       /* and phases from the segment's generator */
-        CHUNKS(m, s->i, H, 40) {
+        CHUNKS(m, s->i, H, 60) {
             double u = (double)(pcg_next(&s->g) >> 11) * (1.0 / 9007199254740992.0), us, uc;
             dsincos(u * TINE_2PI, &us, &uc);
             double a = s->nr[i]; s->nr[i] = a * uc; s->ni[i] = a * us;
@@ -477,7 +477,7 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
         s->i = 0; s->phase = 8;
         /* fall through */
     case 8:
-        CHUNKS(m, s->i, N, 80) {
+        CHUNKS(m, s->i, N, 40) {
             int k = i;
             uint64_t r = ((uint64_t)k * (uint64_t)k) % (2 * (uint64_t)N);
             dsincos((double)r * (TINE_PI / N), &s->qs[k], &s->qc[k]);
@@ -493,7 +493,7 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
         /* fall through */
     case 10:                                      /* both spectra hermitian: lines + i noise */
     spectra:
-        CHUNKS(m, s->i, N, 11) {
+        CHUNKS(m, s->i, N, 5) {
             int k = i, top = (N - 1) / 2;
             double a = 0, b = 0, g = 0, h = 0;
             if (k < H) { a = s->hr[k]; b = s->hi[k]; g = s->nr[k]; h = s->ni[k]; }
@@ -504,7 +504,7 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
         s->i = 0; s->phase = 11;
         /* fall through */
     case 11:                                      /* the inverse transform, Bluestein's */
-        CHUNKS(m, s->i, s->M, 15) {
+        CHUNKS(m, s->i, s->M, 3) {
             int k = i;
             if (k < N) { s->ar[k] = s->zr[k] * s->qc[k] - s->zi[k] * s->qs[k]; s->ai[k] = s->zr[k] * s->qs[k] + s->zi[k] * s->qc[k]; }
             else { s->ar[k] = 0.0; s->ai[k] = 0.0; }
@@ -516,7 +516,7 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
         s->i = 0; s->phase = 13;
         /* fall through */
     case 13:
-        CHUNKS(m, s->i, s->M, 12) {
+        CHUNKS(m, s->i, s->M, 1) {
             int k = i;
             double Cr = s->ar[k] * s->br[k] - s->ai[k] * s->bi[k], Ci = s->ar[k] * s->bi[k] + s->ai[k] * s->br[k];
             s->ar[k] = Cr; s->ai[k] = Ci;
@@ -528,7 +528,7 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
         s->i = 0; s->phase = 15;
         /* fall through */
     case 15:
-        CHUNKS(m, s->i, N, 4) {
+        CHUNKS(m, s->i, N, 2) {
             int k = i; double sc = 1.0 / s->M;
             double cr = s->ar[k] * sc, ci = s->ai[k] * sc;
             s->out[k] = s->qc[k] * cr - s->qs[k] * ci; s->noise[k] = s->qc[k] * ci + s->qs[k] * cr;
@@ -551,7 +551,7 @@ static int seg_run(tine_ctx *c, meter *m, seg *s)
         s->i = 0; s->jl = 0; s->phase = 18;
         /* fall through */
     case 18:
-        CHUNKS(m, s->i, N, 8) {
+        CHUNKS(m, s->i, N, 5) {
             s->noise[i] = s->noise[i] * lin((double)i, s->xp, s->ge, (int)s->nf, &s->jl);
         }
         s->i = 0; s->phase = 19;
@@ -635,7 +635,7 @@ static int tsyn_run(tine_ctx *c, meter *m, tsyn *z, const int64_t *bands, int nb
         /* fall through */
     case 5:                                       /* a block of 64 at a time, each sample as one sum */
         for (int64_t i; (i = z->i) < z->L; z->i = i + 64) {
-            if (MORE(m, 2 * 64)) return 0;
+            if (MORE(m, 48)) return 0;
             double *restrict ys = z->y + z->s + i; const double *restrict Rr = z->Rr, *restrict Ri = z->Ri;
             double cr = z->br[i >> 6], ci = z->bi[i >> 6];
             int nn = z->L - i < 64 ? (int)(z->L - i) : 64;
@@ -644,7 +644,7 @@ static int tsyn_run(tine_ctx *c, meter *m, tsyn *z, const int64_t *bands, int nb
         z->jc++; z->phase = 4;
         goto component;
     case 6:                                       /* the attack under, then the model */
-        CHUNKS(m, z->i, n, 6) {
+        CHUNKS(m, z->i, n, 3) {
             double w = ((double)i - (double)z->s) / (double)z->cf; w = w < 0.0 ? 0.0 : w > 1.0 ? 1.0 : w;
             double xp = i < z->s + z->cf ? z->xa[i] : 0.0;
             t->x[i] = (float)(xp * (1.0 - w) + z->y[i] * w);
@@ -679,7 +679,7 @@ static int tsyn_run(tine_ctx *c, meter *m, tsyn *z, const int64_t *bands, int nb
     }
         /* fall through */
     case 3:                                       /* the loop repeated */
-        CHUNKS(m, z->i, n, 4) {
+        CHUNKS(m, z->i, n, 3) {
             int64_t L = z->b - z->a, q = (i - z->a) % L; if (q < 0) q += L;
             z->y[i] = z->loop[q];
         }
@@ -687,7 +687,7 @@ static int tsyn_run(tine_ctx *c, meter *m, tsyn *z, const int64_t *bands, int nb
         /* fall through */
     case 4:                                       /* under the head */
         for (; z->i < z->a + z->cf; z->i++) {
-            if (MORE(m, 60)) return 0;
+            if (MORE(m, 5)) return 0;
             int64_t i = z->i; double w = 1.0;
             if (i >= z->a) w = 0.5 + 0.5 * dcos(TINE_PI * (double)(i - z->a) / (double)z->cf);
             z->y[i] = z->head[i] + z->y[i] * (1.0 - w);
@@ -748,7 +748,7 @@ static int sev_run(tine_ctx *c, meter *m, sev *e, const tpl *tpls)
     case 3: {                                     /* the template, read at its positions */
         const tpl *t = e->t;
         double fa = (double)t->a, fb = (double)t->b, Lf = (double)(t->b - t->a);
-        CHUNKS(m, e->i, e->length, 20) {
+        CHUNKS(m, e->i, e->length, 17) {
             if (i && e->pk) e->acc = e->acc + e->r0 * curve_at(&e->qp, i - 1);
             double p = e->pk ? (i ? e->p0 + e->acc : e->p0) : e->p0 + (double)i * e->r0;
             if (t->b > t->a && p >= fb) {
@@ -767,12 +767,12 @@ static int sev_run(tine_ctx *c, meter *m, sev *e, const tpl *tpls)
     }
         /* fall through */
     case 4:                                       /* the tone filter, forwards */
-        CHUNKS(m, e->i, e->length, 4) { e->lo[i] = biquad1(e->k, e->z, e->x[i]); }
+        CHUNKS(m, e->i, e->length, 10) { e->lo[i] = biquad1(e->k, e->z, e->x[i]); }
         e->z[0] = e->z[1] = 0; e->i = e->length - 1; e->phase = 5;
         /* fall through */
     case 5:                                       /* and back */
         while (e->i >= 0) {
-            if (MORE(m, 4 * 64)) return 0;
+            if (MORE(m, 10 * 64)) return 0;
             int64_t i = e->i, end = i >= 64 ? i - 64 : -1;
             for (; i > end; i--) e->lo[i] = biquad1(e->k, e->z, e->lo[i]);
             e->i = end;
@@ -780,12 +780,12 @@ static int sev_run(tine_ctx *c, meter *m, sev *e, const tpl *tpls)
         e->i = 0; e->phase = 6;
         /* fall through */
     case 6:
-        CHUNKS(m, e->i, e->length, 2) { e->x[i] = e->lo[i] + (e->x[i] - e->lo[i]) * e->kk; }
+        CHUNKS(m, e->i, e->length, 5) { e->x[i] = e->lo[i] + (e->x[i] - e->lo[i]) * e->kk; }
         e->i = 0; e->phase = 7;
         break;
     }
     if (e->phase == 7) {                          /* under the gain, into the ring */
-        CHUNKS(m, e->i, e->length, 6) {
+        CHUNKS(m, e->i, e->length, 9) {
             double y = e->x[i] * curve_at(&e->qg, i);
             int64_t o = e->frame + i;
             if (o >= 0 && o < e->L) e->dst[o & (e->W - 1)] = e->dst[o & (e->W - 1)] + y;
@@ -822,7 +822,7 @@ static int nev_run(tine_ctx *c, meter *m, nev *e, const patch *pats, double *x, 
     case 1:                                       /* the phase modulation, a block of the phasor at a time */
         if (e->pm_on)
             for (int64_t i0; (i0 = e->i) < length; e->i = i0 + 64) {
-                if (MORE(m, 22 * 64)) return 0;
+                if (MORE(m, 17 * 64)) return 0;
                 phz *z = &e->za; if (i0) phz_adv(z);
                 int nn = length - i0 < 64 ? (int)(length - i0) : 64; double Br = z->Br, Bi = z->Bi, dp = p->pm_depth;
                 double *restrict sa = e->sa + i0, *restrict ca = e->ca + i0;
@@ -848,7 +848,7 @@ static int nev_run(tine_ctx *c, meter *m, nev *e, const patch *pats, double *x, 
         const partial *q = &p->pt[e->k];
         int plain = q->pm == 0 || !e->pm_on;
         for (int64_t i0; (i0 = e->i) < length; e->i = i0 + 64) {      /* a block of the phasor at a time */
-            if (MORE(m, 2 * 64)) return 0;
+            if (MORE(m, 60)) return 0;
             phz *z = &e->zb; if (i0) phz_adv(z);
             int nn = length - i0 < 64 ? (int)(length - i0) : 64; double Br = z->Br, Bi = z->Bi, *xs = x + i0;
             if (plain) for (int j = 0; j < nn; j++) xs[j] = xs[j] + (Br * z->Ri[j] + Bi * z->Rr[j]);
@@ -877,7 +877,7 @@ static int nev_run(tine_ctx *c, meter *m, nev *e, const patch *pats, double *x, 
         /* fall through */
     case 6:                                       /* its envelope, gain and fade */
         for (int64_t i0; (i0 = e->i) < length; e->i = i0 + 64) {
-            if (MORE(m, 5 * 64)) return 0;
+            if (MORE(m, 280)) return 0;
             phz *za = &e->za, *zb = &e->zb; if (i0) { phz_adv(za); phz_adv(zb); }
             int64_t end = length - i0 < 64 ? length : i0 + 64;
             for (int64_t i = i0; i < end; i++) {
@@ -898,7 +898,7 @@ static int nev_run(tine_ctx *c, meter *m, nev *e, const patch *pats, double *x, 
     }
     if (e->phase == 7) {                          /* under its tap, into the ring */
         double gv = p->taps[e->tap] * dpow((double)e->v / p->vref, p->vexp) * p->part;
-        CHUNKS(m, e->i, length, 3) {
+        CHUNKS(m, e->i, length, 2) {
             int64_t o = e->frame + i;
             if (o >= 0 && o < e->L) e->dst[o & (e->W - 1)] = e->dst[o & (e->W - 1)] + x[i] * gv;
         }
@@ -1002,12 +1002,12 @@ static int job_run(tine_job *j, meter *m)
         j->i = 0; j->stage = ST_H;
         /* fall through */
     case ST_H:
-        CHUNKS(m, j->i, j->hn, 1) { j->H[i] = (double)j->hq[i] * (1.0 / 1073741824.0); }
+        CHUNKS(m, j->i, j->hn, 3) { j->H[i] = (double)j->hq[i] * (1.0 / 1073741824.0); }
         cv_begin(j->hn); j->part = 0; j->stage = ST_CV;
         /* fall through */
     case ST_CV:                                   /* the room's response, a part at a time */
         for (; j->part < cv_parts; j->part++) {
-            if (MORE(m, j->kept ? 9000 : 350000)) return 0;
+            if (MORE(m, j->kept ? 9000 : 210000)) return 0;
             if (j->kept) cv_clear(j->part); else cv_part(j->H, (int)j->hn, j->part);
         }
         if (!j->kept) { memcpy(tk.rec, j->rec, (size_t)j->rl); tk.rl = j->rl; tk.hn = j->hn; }
@@ -1065,7 +1065,7 @@ static int job_run(tine_job *j, meter *m)
     }
         /* fall through */
     case ST_ZERO:
-        CHUNKS(m, j->i, j->W > j->roll ? j->W : j->roll, 12) {
+        CHUNKS(m, j->i, j->W > j->roll ? j->W : j->roll, 5) {
             if (i < j->W) { j->ds[i] = 0.0; j->da[i] = 0.0; }
             if (i < j->roll) j->out[i] = 0;          /* the end's, until it comes */
         }
@@ -1087,7 +1087,7 @@ static int job_run(tine_job *j, meter *m)
             if (j->k == j->nblk) break;
             if (j->sub == 0 && j->e < j->nev) {   /* the next event, if it starts in this block */
                 if (!j->have) {
-                    if (MORE(m, 4)) return 0;
+                    if (MORE(m, 7)) return 0;
                     j->frame += get(c, P_EV); j->kind = get(c, P_EV); j->have = 1;
                 }
                 if (j->frame < (j->k + 1) * CV_B) {
@@ -1112,7 +1112,7 @@ static int job_run(tine_job *j, meter *m)
             int64_t t0 = j->k * CV_B;
             switch (j->sub) {
             case 0:                               /* the dry block: templates' high-passed, and notes' */
-                if (MORE(m, 6 * CV_B)) return 0;
+                if (MORE(m, 10 * CV_B)) return 0;
                 for (int i = 0; i < CV_B; i++) {
                     int64_t t = t0 + i, s = t & W1;
                     j->blk[i] = t < j->L ? biquad1(j->hk, j->hz, j->ds[s]) + j->da[s] : 0.0;
@@ -1121,19 +1121,19 @@ static int job_run(tine_job *j, meter *m)
                 j->sub = 1;
                 /* fall through */
             case 1:
-                if (MORE(m, 150000)) return 0;
+                if (MORE(m, 180000)) return 0;
                 cv_in(j->blk); j->part = 0; j->sub = 2;
                 /* fall through */
             case 2:
-                for (; j->part < cv_parts; j->part++) { if (MORE(m, 8000)) return 0; cv_mac(j->part); }
+                for (; j->part < cv_parts; j->part++) { if (MORE(m, 5000)) return 0; cv_mac(j->part); }
                 j->sub = 3;
                 /* fall through */
             case 3:
-                if (MORE(m, 150000)) return 0;
+                if (MORE(m, 165000)) return 0;
                 cv_out(j->wet); j->sub = 4;
                 /* fall through */
             case 4:                               /* dry + wet, to out or to the start it folds onto */
-                if (MORE(m, 12 * CV_B)) return 0;
+                if (MORE(m, 7 * CV_B)) return 0;
                 for (int i = 0; i < CV_B && t0 + i < j->L; i++) {
                     int64_t t = t0 + i; double v = j->blk[i] + j->wet[i] * j->rg;
                     if (t < j->frames) { if (t < j->hn2) j->head[t] = v; emit(j, t, v); }
@@ -1149,7 +1149,7 @@ static int job_run(tine_job *j, meter *m)
         j->i = 0; j->stage = ST_FIX;
         /* fall through */
     case ST_FIX:                                  /* the start, with the tail folded on */
-        CHUNKS(m, j->i, j->hn2, 8) { emit(j, i, j->head[i]); }
+        CHUNKS(m, j->i, j->hn2, 9) { emit(j, i, j->head[i]); }
         j->ready = j->frames; j->stage = ST_DONE;
         /* fall through */
     default:

@@ -198,7 +198,7 @@ static int room_run(room_job *j, meter *m)
         j->i = 0; j->phase = 1;
         /* fall through */
     case 1:
-        CHUNKS(m, j->i, n, 3) rm_h[i] = 0;
+        CHUNKS(m, j->i, n, 4) rm_h[i] = 0;
         j->ch = 0; j->phase = 2;
         /* fall through */
     case 2:
@@ -209,7 +209,7 @@ static int room_run(room_job *j, meter *m)
         /* fall through */
     case 3:                                       /* taps of the low-passed impulse */
         for (; j->k < j->ntaps; j->k++) {
-            if (MORE(m, 2048)) return 0;
+            if (MORE(m, 2660)) return 0;
             double ms = rd_f64(&j->t), tg = rd_f64(&j->t); int sign = (int8_t)rd_u(&j->t, 1);
             if (!(ms >= 0 && ms <= 10000 && tg >= -1e3 && tg <= 1e3)) return -1;
             double jitter = -3.0 + 6.0 * pcg_double(&j->g);
@@ -221,7 +221,7 @@ static int room_run(room_job *j, meter *m)
         j->i = 0; j->phase = 4;
         /* fall through */
     case 4:
-        CHUNKS(m, j->i, n, 3) rm_ir[i] = 0;
+        CHUNKS(m, j->i, n, 4) rm_ir[i] = 0;
         j->r.p = j->bands;
         j->nb = (int)rd_u(&j->r, 1); j->b = 0;
         j->phase = 5;
@@ -238,7 +238,7 @@ static int room_run(room_job *j, meter *m)
         j->dot = 0; j->i = 0; j->phase = 6;
         /* fall through */
     case 6:                                       /* Gaussian noise through the band's filter, decaying; and its energy */
-        CHUNKS(m, j->i, n, 30 + 5 * j->bs) {
+        CHUNKS(m, j->i, n, 39 + 13 * j->bs / 2) {
             float c = (float)normal(&j->g);
             for (int s = 0; s < j->bs; s++) {
                 float y = j->sos[s][0] * c + j->z[s][0];
@@ -256,17 +256,17 @@ static int room_run(room_job *j, meter *m)
         j->i = 0; j->phase = 70;
         /* fall through */
     case 70:
-        CHUNKS(m, j->i, n, 4) rm_ir[i] = (float)((double)rm_ir[i] + rm_u[i] * j->a * j->sc);
+        CHUNKS(m, j->i, n, 5) rm_ir[i] = (float)((double)rm_ir[i] + rm_u[i] * j->a * j->sc);
         j->b++; j->phase = 5;
         goto band;
     case 8:
     sum:
-        CHUNKS(m, j->i, n, 5) rm_h[i] += 0.5 * (double)rm_ir[i];
+        CHUNKS(m, j->i, n, 7) rm_h[i] += 0.5 * (double)rm_ir[i];
         j->ch++; j->phase = 2;
         goto channel;
     case 9:
     out:
-        CHUNKS(m, j->i, n, 20) {
+        CHUNKS(m, j->i, n, 26) {
             double v = rm_h[i] * (j->gain * 1073741824.0) + 0.5;
             if (!(v > -4.6e18)) v = v != v ? 0.0 : -4.6e18;     /* clamp, NaN to 0 */
             if (v > 4.6e18) v = 4.6e18;
