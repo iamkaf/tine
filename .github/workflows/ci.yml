@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (${{ matrix.cc }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, cc: gcc }
+          - { os: ubuntu-24.04, cc: clang }
+          - { os: macos-latest, cc: clang }   # arm64, where FMA is there to be misused
+    env:
+      CC: ${{ matrix.cc }}
+      SAN_CC: clang
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13.16"
+      - run: python -m pip install numpy==2.5.5
+      - name: Freestanding build
+        run: $CC -std=c11 -Os -ffreestanding -Wall -Wextra -Werror -c src/tine.c -o tine.o
+      - name: C against Python, and mutated banks
+        run: python tests/test.py 300
