@@ -215,7 +215,10 @@ the caller's buffers.
 ## Memory
 
 The C decoder takes all its memory from the caller: an arena (`work`) and the
-output. Rendering a piece needs two doubles per sample of the piece and its
-tail, the templates it plays, and scratch for the largest segment's transforms;
-a 77-second piece with a 9-second tail needs about 130 MB. The room and the
-convolution also use 15 MB of static buffers.
+output. It streams a piece in blocks of 4096 samples, so the arena holds two
+rings as long as a block and the longest event, the start of a looping piece
+until its tail has folded on, the templates the piece plays (as float), the
+longest note, Bluestein's tables for the segment lengths templates share (up to
+12 MB), and scratch for one template or event at a time: about 45 MB for a
+77-second piece. The room and the convolution also use 16 MB of static
+buffers.

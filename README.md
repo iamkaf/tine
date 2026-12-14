@@ -31,10 +31,10 @@ piece plays; the three pieces in one bank share theirs.
 
 | Piece | Length | Opus 20 kbps | Tine, alone | Tine, one bank |
 |---|---:|---:|---:|---:|
-| In-game loop | 76.8 s | 196,891 | 26,707 | |
-| Title loop | 28.8 s | 74,395 | 23,942 | |
-| Game over | 5.6 s | 15,194 | 6,137 | |
-| All three | 111.2 s | 286,480 | 56,786 | 40,952 |
+| In-game loop | 76.8 s | 196,891 | 27,213 | |
+| Title loop | 28.8 s | 74,395 | 24,215 | |
+| Game over | 5.6 s | 15,194 | 6,150 | |
+| All three | 111.2 s | 286,480 | 57,578 | 41,633 |
 
 In a listening test on the title, against Opus at about the same size (42 KB),
 the listener preferred Tine.
@@ -51,15 +51,15 @@ The decoder, for x86-64, built with GCC 16.2 using `-Os -ffreestanding`:
 
 | | Code + read-only data | LZMA |
 |---|---:|---:|
-| `tine.c` | 22,333 | 11,548 |
+| `tine.c` | 30,025 | 15,935 |
 
 Decoding, single-threaded on a Ryzen 7 5700X, and the arena each piece needs:
 
-| Piece | Time | Per second of music | Arena |
-|---|---:|---:|---:|
-| In-game loop | 2.43 s | 32 ms | 128 MB |
-| Title loop | 1.89 s | 66 ms | 96 MB |
-| Game over | 0.28 s | 50 ms | 32 MB |
+| Piece | Time | Per second of music | Arena | First half second ready |
+|---|---:|---:|---:|---:|
+| In-game loop | 1.70 s | 22 ms | 45 MB | after 135 ms of work |
+| Title loop | 1.12 s | 39 ms | 44 MB | after 230 ms |
+| Game over | 0.22 s | 39 ms | 13 MB | after 107 ms |
 
 ## Decode
 
@@ -79,21 +79,25 @@ int64_t n = tine_decode(bank, len, piece, out, cap, work, wsize);
 /* n samples in out, or TINE_EBANK (a malformed bank) or TINE_EMEM (too little room) */
 ```
 
-A program that must keep running meanwhile, such as a game rendering its
-music over its ticks, renders the same samples a step at a time:
+A game renders the same samples a step at a time, a step a frame, and can
+start playing long before the piece is done: the render streams, block by
+block, and `tine_ready` says how much of `out` may be played.
 
 ```c
 int64_t n = tine_start(bank, len, piece, out, cap, work, wsize);   /* reads the bank */
-while (n >= 0 && tine_step(work, 1000000) == 0) { /* a tick's other work */ }
+/* each frame: */
+int r = tine_step(work, 2000000);          /* 0: more to do; 1: done */
+int64_t ready = tine_ready(work);          /* samples of out that may be played */
 ```
 
-Each step does work until its cost passes the budget given (1,000,000 is a
-few milliseconds here). One item of work cannot be split: the longest, the
-room and the longest instrument, take about 100 ms each here.
+A step stops once its work passes the budget; here 1,000,000 is about half a
+millisecond, and the longest single item of work, which a step cannot split,
+about 0.4 ms. A looping piece's start takes the tail of its end only when the
+render is done; until then `out` holds the start as it sounds on a first play.
 
 Any bytes at all are safe to give it: a malformed bank is refused, and nothing
 is read or written outside the buffers given. It is not reentrant, as the room
-and the convolution keep 15 MB of static buffers.
+and the convolution keep 16 MB of static buffers.
 
 There is no general encoder yet: banks are made from a score by a converter
 written for one music tool.
