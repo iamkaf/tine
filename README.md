@@ -79,6 +79,18 @@ int64_t n = tine_decode(bank, len, piece, out, cap, work, wsize);
 /* n samples in out, or TINE_EBANK (a malformed bank) or TINE_EMEM (too little room) */
 ```
 
+A program that must keep running meanwhile, such as a game rendering its
+music over its ticks, renders the same samples a step at a time:
+
+```c
+int64_t n = tine_start(bank, len, piece, out, cap, work, wsize);   /* reads the bank */
+while (n >= 0 && tine_step(work, 1000000) == 0) { /* a tick's other work */ }
+```
+
+Each step does work until its cost passes the budget given (1,000,000 is a
+few milliseconds here). One item of work cannot be split: the longest, the
+room and the longest instrument, take about 100 ms each here.
+
 Any bytes at all are safe to give it: a malformed bank is refused, and nothing
 is read or written outside the buffers given. It is not reentrant, as the room
 and the convolution keep 15 MB of static buffers.

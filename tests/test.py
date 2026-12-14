@@ -18,8 +18,10 @@ def build(tmp):
     subprocess.run([SAN_CC, *FLAGS, "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-o", san, os.path.join(ROOT, "src", "tine.c")], check=True)
     return plain, san
 
-def c_decode(exe, path, piece, out, timeout=60):
-    r = subprocess.run([exe, path, str(piece), out], capture_output=True, timeout=timeout, env=dict(os.environ, ASAN_OPTIONS="allocator_may_return_null=1", TINE_WORK_MB="256"))
+def c_decode(exe, path, piece, out, timeout=60, step=None):
+    env = dict(os.environ, ASAN_OPTIONS="allocator_may_return_null=1", TINE_WORK_MB="256")
+    if step: env["TINE_STEP"] = str(step)
+    r = subprocess.run([exe, path, str(piece), out], capture_output=True, timeout=timeout, env=env)
     if r.returncode == 0: return np.fromfile(out, "<i2")
     err = r.stderr.decode(errors="replace")
     if r.returncode == 1 and "tine: error" in err: return int(err.split("error")[1].split()[0])
@@ -36,7 +38,10 @@ def equal_bank(exe, data, tmp, label):
         c = c_decode(exe, path, i, os.path.join(tmp, "out.raw"), timeout=1200)
         assert not isinstance(c, int), f"{label} piece {i}: C rejected ({c})"
         assert np.array_equal(c, y), f"{label} piece {i}: {np.sum(c != y)} samples differ"
-    print(f"ok  {label}: {len(ref)} pieces, C equals Python", flush=True)
+        for step in (1, 250000):                  # a step at a time: the same samples
+            c = c_decode(exe, path, i, os.path.join(tmp, "out.raw"), timeout=1200, step=step)
+            assert not isinstance(c, int) and np.array_equal(c, y), f"{label} piece {i}: stepped by {step}, differs"
+    print(f"ok  {label}: {len(ref)} pieces, C equals Python, whole and a step at a time", flush=True)
 
 def mutate(data, g):
     b = bytearray(data); kind = g.integers(5)
@@ -67,7 +72,7 @@ def main():
             m = mutate(base, g); path = os.path.join(tmp, "m.tine"); open(path, "wb").write(m)
             outs = []
             for piece in (0, 1):
-                outs.append(c_decode(san, path, piece, os.path.join(tmp, "m.raw")))
+                outs.append(c_decode(san, path, piece, os.path.join(tmp, "m.raw"), step=[None, 1, 5000][k % 3]))
             if any(isinstance(o, int) and o == -2 for o in outs): seen["memory"] += 1; continue
             ref = py_decode(m)
             if ref is None:

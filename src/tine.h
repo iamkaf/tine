@@ -14,4 +14,16 @@
  * convolution keep static buffers. */
 int64_t tine_decode(const uint8_t *bank, size_t len, int which, int16_t *out, int64_t cap, void *work, size_t wsize);
 
+/* The same render a step at a time, for a program that must keep running
+ * meanwhile (a game renders over its ticks). tine_start reads the bank and
+ * returns the piece's length in samples, or TINE_EBANK / TINE_EMEM; the job
+ * lives at the start of work, and bank, out and work must stay until it is
+ * done. Each tine_step does items of work until their cost passes budget (at
+ * least one item; a cost is roughly a sample's work, so 1,000,000 is about
+ * a few milliseconds) and returns 0 while there is more, 1 when out holds the
+ * piece, or TINE_EBANK / TINE_EMEM. The samples are the same whatever the
+ * budgets. One job at a time, as tine_decode. */
+int64_t tine_start(const uint8_t *bank, size_t len, int which, int16_t *out, int64_t cap, void *work, size_t wsize);
+int tine_step(void *work, int64_t budget);
+
 #endif
