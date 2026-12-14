@@ -95,6 +95,17 @@ millisecond, and the longest single item of work, which a step cannot split,
 about 0.4 ms. A looping piece's start takes the tail of its end only when the
 render is done; until then `out` holds the start as it sounds on a first play.
 
+A game that plays several pieces of a bank can keep the templates between
+them: with `tine_keep(mem, size)`, memory that holds every template of the
+bank (19 MB for the three pieces above), each template is made once, by the
+first piece that plays it, and the room's response is kept whenever the next
+piece has the same room. The samples are the same; on the bank above, the
+in-game loop after the title renders in about two thirds of the time.
+
+```c
+tine_keep(keep, keep_size);                /* once; keep it while you render */
+```
+
 Any bytes at all are safe to give it: a malformed bank is refused, and nothing
 is read or written outside the buffers given. It is not reentrant, as the room
 and the convolution keep 16 MB of static buffers.

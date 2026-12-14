@@ -41,7 +41,10 @@ def equal_bank(exe, data, tmp, label):
         for step in (1, 250000):                  # a step at a time: the same samples
             c = c_decode(exe, path, i, os.path.join(tmp, "out.raw"), timeout=1200, step=step)
             assert not isinstance(c, int) and np.array_equal(c, y), f"{label} piece {i}: stepped by {step}, differs"
-    print(f"ok  {label}: {len(ref)} pieces, C equals Python, whole and a step at a time", flush=True)
+        order = ",".join(str(k) for k in [*range(i + 1, len(ref)), *range(i + 1)])   # after the others, their templates kept
+        c = c_decode(exe, path, order, os.path.join(tmp, "out.raw"), timeout=1200, step=7777)
+        assert not isinstance(c, int) and np.array_equal(c, y), f"{label} piece {i}: after {order[:-2]}, kept, differs"
+    print(f"ok  {label}: {len(ref)} pieces, C equals Python, whole, a step at a time, and after the others kept", flush=True)
 
 def mutate(data, g):
     b = bytearray(data); kind = g.integers(5)
@@ -71,7 +74,7 @@ def main():
         for k in range(n):
             m = mutate(base, g); path = os.path.join(tmp, "m.tine"); open(path, "wb").write(m)
             outs = []
-            for piece in (0, 1):
+            for piece in (0, "0,1" if k % 2 else 1):   # every other piece 1 after 0, the templates kept
                 outs.append(c_decode(san, path, piece, os.path.join(tmp, "m.raw"), step=[None, 1, 5000][k % 3]))
             if any(isinstance(o, int) and o == -2 for o in outs): seen["memory"] += 1; continue
             ref = py_decode(m)

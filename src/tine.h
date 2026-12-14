@@ -32,4 +32,12 @@ int tine_step(void *work, int64_t budget);
  * on a first play; a tine_step that returns 1 makes it whole (FORMAT.md). */
 int64_t tine_ready(const void *work);
 
+/* Memory for a bank's templates, kept from one render to the next (0 for none,
+ * the default): a piece then makes only those no piece before it made, and its
+ * render starts and runs sooner. It must hold every template of the bank as
+ * float (19 MB for a bank of three pieces of a minute or so; FORMAT.md,
+ * "Memory"), or it is not used. The room is kept too, in the decoder's own
+ * memory, whenever the next piece has the same one. Keep mem while you render. */
+void tine_keep(void *mem, size_t size);
+
 #endif

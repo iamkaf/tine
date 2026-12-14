@@ -76,6 +76,11 @@ static int cv_begin(int n)
     cv_p = 0;
     return cv_parts;
 }
+/* part p of the input's history cleared, the response kept: a piece with the room the last one had */
+static void cv_clear(int p)
+{
+    for (int k = 0; k < CV_H; k++) cv_xr[p][k] = cv_xi[p][k] = 0;
+}
 static void cv_part(const double *h, int n, int p)
 {
     for (int i = 0; i < CV_N; i++) { cv_re[i] = (i < CV_B && p * CV_B + i < n) ? h[p * CV_B + i] : 0; cv_im[i] = 0; }

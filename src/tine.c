@@ -27,6 +27,13 @@ typedef struct {
 
 
 
+/* ---- what one piece leaves the next of the same bank (tine_keep) ---- */
+static struct {
+    uint8_t *mem; size_t size;                /* the caller's, for the templates */
+    uint64_t hash, len; int64_t nt;           /* the bank they are of */
+    uint8_t rec[65536]; int64_t rl, hn;       /* the room whose response the convolution holds, if rl */
+} tk;
+
 /* ---- the arena ---- */
 #ifdef TINE_PEAK
 static size_t tine_peak;                  /* the most of the arena used, for measuring */
@@ -892,7 +899,7 @@ typedef struct {
     double rg, G, hp, hk[5], hz[2];
     double *ds, *da, *head, *blk, *wet, *cache; int64_t ckey[4]; size_t mark;
     tsyn ts; sev se; nev ne; blu bl[8]; int nbl;
-    int16_t *out; int64_t cap, ready;
+    int16_t *out; int64_t cap, ready; int kept;
 } tine_job;
 enum { ST_ROOM, ST_H, ST_CV, ST_SETUP, ST_ZERO, ST_RUN, ST_FIX, ST_DONE };
 
@@ -945,7 +952,13 @@ static int job_run(tine_job *j, meter *m)
     tine_ctx *c = &j->c; int64_t W1 = j->W - 1;
     for (;;) switch (j->stage) {
     case ST_ROOM:
+        if (!j->sub && tk.rl == j->rl && !memcmp(tk.rec, j->rec, (size_t)j->rl)) {   /* the last piece's room */
+            j->hn = tk.hn; j->mark = c->used;
+            cv_begin((int)j->hn); j->part = 0; j->kept = 1; j->stage = ST_CV;
+            break;
+        }
         if (!j->sub) {
+            tk.rl = 0;                            /* the convolution's response is being replaced */
             j->mark = c->used;
             j->hq = tine_alloc(c, sizeof(int64_t) * ROOM_MAX);
             if (c->bad) return -1;
@@ -968,15 +981,22 @@ static int job_run(tine_job *j, meter *m)
         cv_begin(j->hn); j->part = 0; j->stage = ST_CV;
         /* fall through */
     case ST_CV:                                   /* the room's response, a part at a time */
-        for (; j->part < cv_parts; j->part++) { if (MORE(m, 350000)) return 0; cv_part(j->H, j->hn, j->part); }
+        for (; j->part < cv_parts; j->part++) {
+            if (MORE(m, j->kept ? 9000 : 350000)) return 0;
+            if (j->kept) cv_clear(j->part); else cv_part(j->H, (int)j->hn, j->part);
+        }
+        if (!j->kept) { memcpy(tk.rec, j->rec, (size_t)j->rl); tk.rl = j->rl; tk.hn = j->hn; }
         c->used = j->mark; j->stage = ST_SETUP;
         /* fall through */
     case ST_SETUP: {
         memcpy(c->pl, j->at, sizeof j->at);
         if (!piece_head(c, j)) return -1;
-        float *x = tine_alloc(c, sizeof(float) * (size_t)(j->tsum ? j->tsum : 1));
-        if (c->bad) return -1;
-        for (int64_t i = 0; i < j->nt; i++) if (j->used[i]) { j->tpls[i].x = x; x += j->tpls[i].n; }
+        if (!j->tsum) {}                          /* the templates are kept (tine_keep), placed by start */
+        else {
+            float *x = tine_alloc(c, sizeof(float) * (size_t)j->tsum);
+            if (c->bad) return -1;
+            for (int64_t i = 0; i < j->nt; i++) if (j->used[i]) { j->tpls[i].x = x; x += j->tpls[i].n; }
+        }
         j->W = 1; while (j->W < CV_B + j->maxlen) j->W *= 2;
         W1 = j->W - 1;
         j->hn2 = j->loop ? (j->frames < j->L - j->frames ? j->frames : j->L - j->frames) : 0;
@@ -1172,6 +1192,20 @@ static int64_t start(tine_job *j, const uint8_t *bank, size_t len, int which, in
         if (cap < j->frames) return TINE_EMEM;
         j->tsum = 0;
         for (int64_t i = 0; i < nt; i++) if (j->used[i]) j->tsum += j->tpls[i].n;
+        {                                         /* every template in the keep, if it holds them, made once for the bank */
+            size_t need = ((size_t)nt + 15) & ~(size_t)15;
+            uint8_t *k = (uint8_t *)(((uintptr_t)tk.mem + 15) & ~(uintptr_t)15);
+            for (int64_t i = 0; i < nt; i++) need += ((size_t)j->tpls[i].n * sizeof(float) + 15) & ~(size_t)15;
+            if (tk.mem && need <= tk.size - (size_t)(k - tk.mem)) {
+                uint64_t h = 0xcbf29ce484222325ull;
+                for (size_t i = 0; i < len; i++) h = (h ^ bank[i]) * 0x100000001b3ull;
+                if (h != tk.hash || len != tk.len || nt != tk.nt) { memset(k, 0, (size_t)nt); tk.hash = h; tk.len = len; tk.nt = nt; }
+                j->made = k;
+                size_t at = ((size_t)nt + 15) & ~(size_t)15;
+                for (int64_t i = 0; i < nt; i++) { j->tpls[i].x = (float *)(k + at); at += ((size_t)j->tpls[i].n * sizeof(float) + 15) & ~(size_t)15; }
+                j->tsum = 0;
+            }
+        }
         j->stage = ST_ROOM;
         return j->frames;
     }
@@ -1198,6 +1232,11 @@ int tine_step(void *work, int64_t budget)
     return r;
 }
 
+void tine_keep(void *mem, size_t size)
+{
+    tk.mem = (uint8_t *)mem; tk.size = mem ? size : 0; tk.hash = 0; tk.len = 0; tk.nt = -1;
+}
+
 int64_t tine_ready(const void *work)
 {
     const tine_job *j = job_of((void *)work);
@@ -1217,10 +1256,13 @@ int64_t tine_decode(const uint8_t *bank, size_t len, int which, int16_t *out, in
 #ifdef TINE_MAIN
 #include <stdio.h>
 #include <stdlib.h>
-/* tine BANK PIECE OUT.raw: piece as 16-bit little-endian PCM */
+#include <string.h>
+/* tine BANK PIECE OUT.raw: piece as 16-bit little-endian PCM. PIECE may be a
+ * list, "2,0,1": each is rendered in turn with the templates kept from the
+ * last (tine_keep, TINE_KEEP_MB of it, 64 by default), and the last written. */
 int main(int argc, char **argv)
 {
-    if (argc < 4) { fprintf(stderr, "usage: tine BANK PIECE OUT\n"); return 2; }
+    if (argc < 4) { fprintf(stderr, "usage: tine BANK PIECE[,PIECE...] OUT\n"); return 2; }
     FILE *f = fopen(argv[1], "rb"); if (!f) return 2;
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t *b = malloc((size_t)n + 1);
@@ -1231,12 +1273,21 @@ int main(int argc, char **argv)
     int64_t cap = (int64_t)3600 * TINE_S; int16_t *o = malloc(sizeof(int16_t) * (size_t)cap);
     const char *st = getenv("TINE_STEP");      /* a budget: render a step at a time */
     int64_t r = TINE_EMEM;
-    if (w && o && st) {
-        r = tine_start(b, (size_t)n, atoi(argv[2]), o, cap, w, ws);
-        int s = 0;
-        while (r >= 0 && (s = tine_step(w, atoll(st))) == 0) {}
-        if (s < 0) r = s;
-    } else if (w && o) r = tine_decode(b, (size_t)n, atoi(argv[2]), o, cap, w, ws);
+    const char *km = getenv("TINE_KEEP_MB"), *at = argv[2];
+    size_t ks = (size_t)(km ? atol(km) : 64) << 20; void *k = 0;
+    if (strchr(at, ',') && (k = malloc(ks))) tine_keep(k, ks);
+    for (;;) {
+        int which = atoi(at);
+        if (w && o && st) {
+            r = tine_start(b, (size_t)n, which, o, cap, w, ws);
+            int s = 0;
+            while (r >= 0 && (s = tine_step(w, atoll(st))) == 0) {}
+            if (s < 0) r = s;
+        } else if (w && o) r = tine_decode(b, (size_t)n, which, o, cap, w, ws);
+        if (r < 0 || !(at = strchr(at, ','))) break;
+        at++;
+    }
+    tine_keep(0, 0); free(k);
 #ifdef TINE_DEBUG
     if (r < 0) fprintf(stderr, "line %d\n", tine_line);
 #endif

@@ -225,4 +225,6 @@ until its tail has folded on, the templates the piece plays (as float), the
 longest note, Bluestein's tables for the segment lengths templates share (up to
 12 MB), and scratch for one template or event at a time: about 45 MB for a
 77-second piece. The room and the convolution also use 16 MB of static
-buffers.
+buffers, and keep the room's response for the next piece with the same room.
+Given memory for them (`tine_keep`), the templates live there instead of in
+the arena, all of the bank's as float, each made once for every piece after.
