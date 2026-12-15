@@ -32,6 +32,7 @@ static struct {
     uint8_t *mem; size_t size;                /* the caller's, for the templates */
     uint64_t hash, len; int64_t nt;           /* the bank they are of */
     uint8_t rec[65536]; int64_t rl, hn;       /* the room whose response the convolution holds, if rl */
+    uint32_t count, room;                     /* templates and responses made so far; the response's number in that order */
 } tk;
 
 /* ---- the arena ---- */
@@ -917,7 +918,8 @@ typedef struct {
     tine_ctx c;
     int stage, sub, which, task;
     int64_t nt, nb, npt;
-    int64_t *bands; tpl *tpls; plane (*snap)[P_COUNT]; uint8_t *used, *made; patch *pats;
+    int64_t *bands; tpl *tpls; plane (*snap)[P_COUNT]; uint8_t *used; patch *pats;
+    uint32_t *made;                          /* each template's number in the order things were made (tk.count), 0 until it is */
     uint8_t *rec; int64_t rl, *hq; double *H; int hn, part; room_job rj;
     plane at[P_COUNT], evpl[P_COUNT];        /* where the piece starts; the events' place while a template is made */
     int64_t frames, L, loop, roll, fi, fo, nev, e, frame, kind, have, i, k, nblk, maxlen, maxsyn, W, hn2, tsum, key;
@@ -977,13 +979,12 @@ static int job_run(tine_job *j, meter *m)
     tine_ctx *c = &j->c; int64_t W1 = j->W - 1;
     for (;;) switch (j->stage) {
     case ST_ROOM:
-        if (!j->sub && tk.rl == j->rl && !memcmp(tk.rec, j->rec, (size_t)j->rl)) {   /* the last piece's room */
+        if (j->kept) {                            /* the last piece's room */
             j->hn = tk.hn; j->mark = c->used;
-            cv_begin((int)j->hn); j->part = 0; j->kept = 1; j->stage = ST_CV;
+            cv_begin((int)j->hn); j->part = 0; j->stage = ST_CV;
             break;
         }
         if (!j->sub) {
-            tk.rl = 0;                            /* the convolution's response is being replaced */
             j->mark = c->used;
             j->hq = tine_alloc(c, sizeof(int64_t) * ROOM_MAX);
             if (c->bad) return -1;
@@ -1010,7 +1011,7 @@ static int job_run(tine_job *j, meter *m)
             if (MORE(m, j->kept ? 9000 : 210000)) return 0;
             if (j->kept) cv_clear(j->part); else cv_part(j->H, (int)j->hn, j->part);
         }
-        if (!j->kept) { memcpy(tk.rec, j->rec, (size_t)j->rl); tk.rl = j->rl; tk.hn = j->hn; }
+        if (!j->kept) { memcpy(tk.rec, j->rec, (size_t)j->rl); tk.rl = j->rl; tk.hn = j->hn; tk.room = ++tk.count; }
         c->used = j->mark; j->stage = ST_SETUP;
         /* fall through */
     case ST_SETUP: {
@@ -1077,7 +1078,7 @@ static int job_run(tine_job *j, meter *m)
             int r = 1;
             if (j->task == 1) {                   /* a template */
                 r = tsyn_run(c, m, &j->ts, j->bands, (int)j->nb, (uint64_t)(2 * j->key + 1), j->bl, j->nbl, &j->tw);
-                if (r == 1) { j->made[j->key] = 1; memcpy(c->pl, j->evpl, sizeof j->evpl); j->task = 2; j->se.phase = 0; }
+                if (r == 1) { j->made[j->key] = ++tk.count; memcpy(c->pl, j->evpl, sizeof j->evpl); j->task = 2; j->se.phase = 0; }
             }
             if (r == 1 && j->task == 2) r = sev_run(c, m, &j->se, j->tpls);
             else if (r == 1 && j->task == 3) r = nev_run(c, m, &j->ne, j->pats, j->cache, j->ckey);
@@ -1185,7 +1186,7 @@ static int64_t start(tine_job *j, const uint8_t *bank, size_t len, int which, in
     j->bands = tine_alloc(c, sizeof(int64_t) * (size_t)nb);
     j->tpls = tine_alloc(c, sizeof(tpl) * (size_t)(nt ? nt : 1));
     j->snap = tine_alloc(c, sizeof(plane) * P_COUNT * (size_t)(nt ? nt : 1));
-    j->used = tine_alloc(c, (size_t)(nt ? nt : 1)); j->made = tine_alloc(c, (size_t)(nt ? nt : 1));
+    j->used = tine_alloc(c, (size_t)(nt ? nt : 1)); j->made = tine_alloc(c, sizeof(uint32_t) * (size_t)(nt ? nt : 1));
     j->pats = tine_alloc(c, sizeof(patch) * (size_t)(npt ? npt : 1));
     if (c->bad) return c->bad;
     int64_t *bands = j->bands;
@@ -1227,19 +1228,21 @@ static int64_t start(tine_job *j, const uint8_t *bank, size_t len, int which, in
         j->tsum = 0;
         for (int64_t i = 0; i < nt; i++) if (j->used[i]) j->tsum += j->tpls[i].n;
         {                                         /* every template in the keep, if it holds them, made once for the bank */
-            size_t need = ((size_t)nt + 15) & ~(size_t)15;
+            size_t need = (sizeof(uint32_t) * (size_t)nt + 15) & ~(size_t)15;
             uint8_t *k = (uint8_t *)(((uintptr_t)tk.mem + 15) & ~(uintptr_t)15);
             for (int64_t i = 0; i < nt; i++) need += ((size_t)j->tpls[i].n * sizeof(float) + 15) & ~(size_t)15;
             if (tk.mem && need <= tk.size - (size_t)(k - tk.mem)) {
                 uint64_t h = 0xcbf29ce484222325ull;
                 for (size_t i = 0; i < len; i++) h = (h ^ bank[i]) * 0x100000001b3ull;
-                if (h != tk.hash || len != tk.len || nt != tk.nt) { memset(k, 0, (size_t)nt); tk.hash = h; tk.len = len; tk.nt = nt; }
-                j->made = k;
-                size_t at = ((size_t)nt + 15) & ~(size_t)15;
+                if (h != tk.hash || len != tk.len || nt != tk.nt) { memset(k, 0, sizeof(uint32_t) * (size_t)nt); tk.hash = h; tk.len = len; tk.nt = nt; }
+                j->made = (uint32_t *)k;
+                size_t at = (sizeof(uint32_t) * (size_t)nt + 15) & ~(size_t)15;
                 for (int64_t i = 0; i < nt; i++) { j->tpls[i].x = (float *)(k + at); at += ((size_t)j->tpls[i].n * sizeof(float) + 15) & ~(size_t)15; }
                 j->tsum = 0;
             }
         }
+        j->kept = tk.rl == rl && !memcmp(tk.rec, j->rec, (size_t)rl);
+        if (!j->kept) tk.rl = 0;                  /* the convolution's response will be replaced */
         j->stage = ST_ROOM;
         return j->frames;
     }
@@ -1269,6 +1272,18 @@ int tine_step(void *work, int64_t budget)
 void tine_keep(void *mem, size_t size)
 {
     tk.mem = (uint8_t *)mem; tk.size = mem ? size : 0; tk.hash = 0; tk.len = 0; tk.nt = -1; tk.rl = 0;
+    tk.count = tk.room = 0;
+}
+
+uint32_t tine_kept(void) { return tk.count; }
+
+void tine_keep_first(uint32_t n)
+{
+    uint32_t *made = (uint32_t *)(((uintptr_t)tk.mem + 15) & ~(uintptr_t)15);
+    if (n >= tk.count) return;
+    for (int64_t i = 0; i < tk.nt; i++) if (made[i] > n) made[i] = 0;
+    if (tk.room > n) tk.rl = 0;
+    tk.count = n;
 }
 
 int64_t tine_ready(const void *work)

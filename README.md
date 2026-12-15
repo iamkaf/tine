@@ -109,6 +109,11 @@ after 18 ms of work, and each piece's arena is 36 MB at most.
 tine_keep(keep, keep_size);                /* once; keep it while you render */
 ```
 
+A program that renders ahead, on a thread of its own, can take steps back:
+`tine_kept` notes what a job has kept so far, and `tine_keep_first` goes back
+to such a note when the job is dropped, so the next piece takes the same steps
+as if the job had stopped there.
+
 Any bytes at all are safe to give it: a malformed bank is refused, and nothing
 is read or written outside the buffers given. It is not reentrant, as the room
 and the convolution keep 16 MB of static buffers.

@@ -18,15 +18,15 @@ class Planes:
             out += struct.pack("<BI", w, len(a)) + a.astype({1: "<i1", 2: "<i2", 4: "<i4", 8: "<i8"}[w]).tobytes()
         return bytes(out)
 
-def room_record():
+def room_record(gain=1.0):
     f = lambda v: float(np.float32(v))
     lp = [[f(0.08), f(0.16), f(0.08), 1.0, f(-1.03), f(0.35)]]
     bp = lambda: [[f(0.02), 0.0, f(-0.02), 1.0, f(-1.9), f(0.96)]]
     return room.record_bytes(dict(length=12000, state=0x1234567890abcdef1234567890abcdef, inc=0xda3e39cb94b95bdbda3e39cb94b95bdb,
-        predelay=0.01, fade=0.02, gain=1.0, taps=[(5.0, 0.1, 1), (9.0, 0.05, -1)], early_sos=lp,
+        predelay=0.01, fade=0.02, gain=gain, taps=[(5.0, 0.1, 1), (9.0, 0.05, -1)], early_sos=lp,
         bands=[(100.0, 1000.0, 0.3, 0.2, bp()), (1000.0, 6000.0, 0.2, 0.1, bp())]))
 
-def bank(seed=1):
+def bank(seed=1, gain=1.0):
     g = np.random.default_rng(seed); pl = Planes()
     bands = [0, 200, 800, 2000, 5000, 12000, 24000]
     pl.put("hdr", 1, 2, 2, 2, len(bands)); pl.put("hdr", 48000, 24000); pl.put("hdr", *bands)   # version 1, the pieces' lengths
@@ -54,7 +54,7 @@ def bank(seed=1):
         pl.f64(*(p[k] for k in ("gain", "tilt", "extra", "tau", "decay", "release", "pm_depth", "pm_rate", "vref", "vexp", "part")))
         pl.put("hdr", p["apow"], p["fade"], len(p["taps"])); pl.f64(*p["taps"]); pl.put("hdr", len(p["partials"]))
         for a, b, c, d, e in p["partials"]: pl.f64(a, b, c, d); pl.put("hdr", e)
-    rec = room_record(); pl.put("hdr", len(rec)); pl.put("room", *[b - 256 if b > 127 else b for b in rec])
+    rec = room_record(gain); pl.put("hdr", len(rec)); pl.put("room", *[b - 256 if b > 127 else b for b in rec])
     # piece 0: loops, 1 s, tail 0.5 s
     pl.put("hdr", 48000, 72000, 1, 123, 0, 0, 5); pl.f64(1.3, 0.8, 29.0)
     def lin(frame, key, n, rate, p0):

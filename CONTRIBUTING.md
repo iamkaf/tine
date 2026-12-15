@@ -13,7 +13,7 @@ python3 -m pip install numpy
 python3 tests/test.py [mutants] [bank ...]
 ```
 
-It builds the decoder twice, plain and with address and undefined-behaviour sanitizers (clang, or `SAN_CC`), checks the C decoder against the Python one on a small bank that covers the format and on any bank given, then decodes mutated banks: both decoders must reject each alike or decode it alike, and the sanitized build must survive every one. If you add a check to a decoder, add it to both.
+It builds the decoder twice, plain and with address and undefined-behaviour sanitizers (clang, or `SAN_CC`), checks the C decoder against the Python one on a small bank that covers the format and on any bank given, checks that steps taken back (`tests/keep.c`) leave no trace, then decodes mutated banks: both decoders must reject each alike or decode it alike, and the sanitized build must survive every one. If you add a check to a decoder, add it to both.
 
 CI runs it on Linux with GCC and Clang and on an arm64 Mac. A pull request needs it to pass.
 

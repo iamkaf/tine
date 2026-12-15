@@ -42,4 +42,14 @@ int64_t tine_ready(const void *work);
  * work, as a first one does. */
 void tine_keep(void *mem, size_t size);
 
+/* How many things (templates, and rooms' responses) have been made to keep
+ * so far, and all made after the first n of them forgotten: between a job's
+ * steps, tine_kept notes a place, and tine_keep_first goes back to it. Going
+ * back ends the job; the next tine_start then does the work it would do had
+ * the job stopped at that step. So a program that renders ahead of what it
+ * plays can take back the steps past the point where it changed its mind.
+ * The place must be one of the latest job's, from its tine_start on. */
+uint32_t tine_kept(void);
+void tine_keep_first(uint32_t n);
+
 #endif

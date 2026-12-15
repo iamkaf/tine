@@ -46,6 +46,13 @@ def equal_bank(exe, data, tmp, label):
         assert not isinstance(c, int) and np.array_equal(c, y), f"{label} piece {i}: after {order[:-2]}, kept, differs"
     print(f"ok  {label}: {len(ref)} pieces, C equals Python, whole, a step at a time, and after the others kept", flush=True)
 
+def keep_test(tmp):
+    """Steps taken back (tine_keep_first) leave no trace, over two banks of different rooms."""
+    exe = os.path.join(tmp, "keep"); paths = [os.path.join(tmp, f"room{i}.tine") for i in range(2)]
+    for p, gain in zip(paths, (1.0, 0.5)): open(p, "wb").write(tiny.bank(gain=gain))
+    subprocess.run([CC, *FLAGS[:-1], "-o", exe, os.path.join(HERE, "keep.c")], check=True)
+    print(subprocess.run([exe, *paths], check=True, capture_output=True, text=True, timeout=600).stdout, end="", flush=True)
+
 def mutate(data, g):
     b = bytearray(data); kind = g.integers(5)
     if kind == 0:                      # one byte anywhere
@@ -68,6 +75,7 @@ def main():
         plain, san = build(tmp)
         base = tiny.bank()
         equal_bank(plain, base, tmp, "tiny bank")
+        keep_test(tmp)
         for p in sys.argv[2:]: equal_bank(plain, open(p, "rb").read(), tmp, os.path.basename(p))
         g = np.random.default_rng(7); seen = {"reject": 0, "decode": 0, "memory": 0}; t0 = time.time()
         last = None
